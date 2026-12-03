@@ -2,6 +2,16 @@ import 'package:dartssh2/src/ssh_algorithm.dart';
 import 'package:pointycastle/export.dart';
 
 class SSHKexType extends SSHAlgorithm {
+  /// RFC 10042 hybrid ML-KEM-768 + X25519 key exchange (SHA-256).
+  ///
+  /// Offered only when an [SSHCryptoBackend] with
+  /// [SSHCryptoBackend.supportsMlKem768] is installed.
+  static const mlkem768x25519 = SSHKexType._(
+    name: 'mlkem768x25519-sha256',
+    digestFactory: SHA256Digest.new,
+    isHybrid: true,
+  );
+
   static const x25519 = SSHKexType._(
     name: 'curve25519-sha256@libssh.org',
     digestFactory: SHA256Digest.new,
@@ -67,6 +77,7 @@ class SSHKexType extends SSHAlgorithm {
     required this.name,
     required this.digestFactory,
     this.isGroupExchange = false,
+    this.isHybrid = false,
   });
 
   /// The name of the algorithm. For example, `"ecdh-sha2-nistp256"`.
@@ -76,6 +87,12 @@ class SSHKexType extends SSHAlgorithm {
   final Digest Function() digestFactory;
 
   final bool isGroupExchange;
+
+  /// Whether this key exchange encodes its shared secret `K` as an SSH
+  /// `string` rather than an `mpint` (RFC 10042 PQ/T hybrid KEX).
+  final bool isHybrid;
+
+  bool get requiresMlKem768 => this == mlkem768x25519;
 
   Digest createDigest() => digestFactory();
 }

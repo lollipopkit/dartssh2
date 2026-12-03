@@ -40,8 +40,14 @@ abstract class SSHKexUtils {
     required Uint8List hostKey,
     required Uint8List clientPublicKey,
     required Uint8List serverPublicKey,
-    required BigInt sharedSecret,
+    BigInt? sharedSecret,
+    Uint8List? sharedSecretBytes,
   }) {
+    if ((sharedSecret == null) == (sharedSecretBytes == null)) {
+      throw ArgumentError(
+        'Provide exactly one of sharedSecret or sharedSecretBytes',
+      );
+    }
     final writer = SSHMessageWriter();
     writer.writeUtf8(clientVersion);
     writer.writeUtf8(serverVersion);
@@ -59,7 +65,11 @@ abstract class SSHKexUtils {
 
     writer.writeString(clientPublicKey);
     writer.writeString(serverPublicKey);
-    writer.writeMpint(sharedSecret);
+    if (sharedSecretBytes != null) {
+      writer.writeString(sharedSecretBytes);
+    } else {
+      writer.writeMpint(sharedSecret!);
+    }
 
     final message = writer.takeBytes();
     digest.update(message, 0, message.length);
@@ -71,17 +81,27 @@ abstract class SSHKexUtils {
   /// Derive various keys from the exchange hash.
   static Uint8List deriveKey({
     required Digest digest,
-    required BigInt sharedSecret,
+    BigInt? sharedSecret,
+    Uint8List? sharedSecretBytes,
     required Uint8List exchangeHash,
     required SSHDeriveKeyType keyType,
     required Uint8List sessionId,
     required int keySize,
   }) {
+    if ((sharedSecret == null) == (sharedSecretBytes == null)) {
+      throw ArgumentError(
+        'Provide exactly one of sharedSecret or sharedSecretBytes',
+      );
+    }
     final result = BytesBuilder(copy: false);
 
     while (result.length < keySize) {
       final writer = SSHMessageWriter();
-      writer.writeMpint(sharedSecret);
+      if (sharedSecretBytes != null) {
+        writer.writeString(sharedSecretBytes);
+      } else {
+        writer.writeMpint(sharedSecret!);
+      }
       writer.writeBytes(exchangeHash);
       if (result.isEmpty) {
         writer.writeUint8(keyType.magicChar);

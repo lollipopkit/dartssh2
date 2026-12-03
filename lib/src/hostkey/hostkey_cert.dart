@@ -2,6 +2,7 @@ import 'dart:typed_data';
 
 import 'package:dartssh2/src/hostkey/hostkey_ecdsa.dart';
 import 'package:dartssh2/src/hostkey/hostkey_ed25519.dart';
+import 'package:dartssh2/src/hostkey/hostkey_mldsa44_ed25519.dart';
 import 'package:dartssh2/src/hostkey/hostkey_rsa.dart';
 import 'package:dartssh2/src/message/base.dart';
 import 'package:dartssh2/src/ssh_errors.dart';
@@ -43,15 +44,18 @@ class SSHHostCertificateTrust {
 /// away.
 class SSHHostCertificate {
   static const _suffix = '-cert-v01@openssh.com';
+  static const _mldsa44Ed25519CertType = 'ssh-mldsa44-ed25519-cert';
 
   /// `SSH_CERT_TYPE_HOST`.
   static const hostType = 2;
 
-  /// The certificate's own type, e.g. `ssh-ed25519-cert-v01@openssh.com`.
+  /// The certificate's own type, e.g. `ssh-ed25519-cert-v01@openssh.com` or
+  /// `ssh-mldsa44-ed25519-cert`.
   final String type;
 
   /// The certified key, encoded as a plain host key (`ssh-ed25519`, `ssh-rsa`,
-  /// `ecdsa-sha2-*`). Its fingerprint is the host's, as OpenSSH prints it.
+  /// `ecdsa-sha2-*`, `ssh-mldsa44-ed25519`). Its fingerprint is the host's, as
+  /// OpenSSH prints it.
   final Uint8List publicKey;
 
   final Uint8List _data;
@@ -64,13 +68,27 @@ class SSHHostCertificate {
   factory SSHHostCertificate.decode(Uint8List data) {
     final reader = SSHMessageReader(data);
     final type = reader.readUtf8();
+    final key = SSHMessageWriter();
+    if (type == _mldsa44Ed25519CertType) {
+      reader.readString(); // nonce
+      final pk = reader.readString();
+      if (pk.length != mldsa44Ed25519PublicKeyLength) {
+        throw SSHHostkeyError(
+          'Malformed $type public key length: ${pk.length}',
+        );
+      }
+      key
+        ..writeUtf8(SSHMldsa44Ed25519PublicKey.type)
+        ..writeString(pk);
+      return SSHHostCertificate._(type, key.takeBytes(), data, reader.offset);
+    }
     if (!type.endsWith(_suffix)) {
       throw SSHHostkeyError('Not a host certificate: $type');
     }
     final keyType = type.substring(0, type.length - _suffix.length);
     reader.readString(); // nonce
 
-    final key = SSHMessageWriter()..writeUtf8(keyType);
+    key.writeUtf8(keyType);
     switch (keyType) {
       case SSHEd25519PublicKey.type:
         key.writeString(reader.readString());
@@ -172,6 +190,15 @@ class SSHHostCertificate {
         final key = SSHEd25519PublicKey.decode(signatureKey);
         final sig = SSHEd25519Signature.decode(signature);
         return _checks(() => key.verify(signed, sig));
+      case SSHMldsa44Ed25519PublicKey.type:
+        if (signatureType != keyType) {
+          throw SSHHostkeyError(
+            'Host certificate signature $signatureType does not match $keyType',
+          );
+        }
+        final key = SSHMldsa44Ed25519PublicKey.decode(signatureKey);
+        final sig = SSHMldsa44Ed25519Signature.decode(signature);
+        return _checks(() => key.verify(signed, sig));
       case SSHRsaPublicKey.type:
         // SHA-1 is refused, as OpenSSH refuses it for authorities by default
         // (`CASignatureAlgorithms`).
@@ -249,6 +276,9 @@ class _CertificateFields {
     final signatureKey = reader.readString();
     final signedLength = reader.offset;
     final signature = reader.readString();
+    if (!reader.isDone) {
+      throw const FormatException('Unexpected trailing data in certificate');
+    }
     return _CertificateFields._(
       certType: certType,
       keyId: keyId,

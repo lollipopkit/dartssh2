@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:typed_data';
 
+import 'package:dartssh2/src/algorithm/ssh_crypto_backend.dart';
 import 'package:dartssh2/src/algorithm/ssh_pubkey_type.dart';
 import 'package:dartssh2/src/hostkey/hostkey_cert.dart';
 import 'package:dartssh2/src/http/http_client.dart';
@@ -1628,6 +1629,10 @@ class SSHClient {
     }
 
     void enqueueKeyPair(SSHKeyPair key) {
+      if (key is OpenSSHMldsa44Ed25519KeyPair &&
+          !(sshCryptoBackend?.supportsMlDsa44 ?? false)) {
+        return;
+      }
       final candidates = <SSHSigner>[];
       for (final algo in orderedAlgos) {
         if (algo.isCertificate) continue;

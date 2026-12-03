@@ -133,21 +133,31 @@ class SSH_Message_Global_Request extends SSHMessage {
   static List<SSHHostKey> _parseHostKeys(List<Uint8List> blobs) {
     final result = <SSHHostKey>[];
     for (final blob in blobs) {
-      final type = SSHHostKey.getType(blob);
-      if (type == SSHHostkeyType.ed25519.name) {
-        result.add(SSHEd25519PublicKey.decode(blob));
-      } else if (type == SSHHostkeyType.rsaSha1.name ||
-          type == SSHHostkeyType.rsaSha256.name ||
-          type == SSHHostkeyType.rsaSha512.name) {
-        result.add(SSHRsaPublicKey.decode(blob));
-      } else if (type == SSHHostkeyType.ecdsa256.name ||
-          type == SSHHostkeyType.ecdsa384.name ||
-          type == SSHHostkeyType.ecdsa521.name) {
-        result.add(SSHEcdsaPublicKey.decode(blob));
-      } else {
-        // Optionally handle unsupported types, e.g., log a warning or throw an error
+      try {
+        final type = SSHHostKey.getType(blob);
+        if (type == SSHHostkeyType.ed25519.name) {
+          result.add(SSHEd25519PublicKey.decode(blob));
+        } else if (type == SSHHostkeyType.mldsa44Ed25519.name) {
+          result.add(SSHMldsa44Ed25519PublicKey.decode(blob));
+        } else if (type == SSHHostkeyType.rsaSha1.name ||
+            type == SSHHostkeyType.rsaSha256.name ||
+            type == SSHHostkeyType.rsaSha512.name) {
+          result.add(SSHRsaPublicKey.decode(blob));
+        } else if (type == SSHHostkeyType.ecdsa256.name ||
+            type == SSHHostkeyType.ecdsa384.name ||
+            type == SSHHostkeyType.ecdsa521.name) {
+          result.add(SSHEcdsaPublicKey.decode(blob));
+        } else {
+          assert(() {
+            print('Unsupported host key type in _parseHostKeys: $type');
+            return true;
+          }());
+        }
+      } catch (e) {
+        // Match OpenSSH clientloop.c: skip malformed hostkeys-00 entries
+        // instead of tearing down an authenticated session.
         assert(() {
-          print('Unsupported host key type in _parseHostKeys: $type');
+          print('Ignoring malformed host key in _parseHostKeys: $e');
           return true;
         }());
       }

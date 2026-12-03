@@ -14,6 +14,7 @@ class SSHPubkeyType extends SSHAlgorithm {
   static const ecdsa384 = SSHPubkeyType._('ecdsa-sha2-nistp384');
   static const ecdsa521 = SSHPubkeyType._('ecdsa-sha2-nistp521');
   static const ed25519 = SSHPubkeyType._('ssh-ed25519');
+  static const mldsa44Ed25519 = SSHPubkeyType._('ssh-mldsa44-ed25519');
   static const skEd25519 = SSHPubkeyType._('sk-ssh-ed25519@openssh.com');
   static const skEcdsa256 =
       SSHPubkeyType._('sk-ecdsa-sha2-nistp256@openssh.com');
@@ -32,6 +33,8 @@ class SSHPubkeyType extends SSHAlgorithm {
       SSHPubkeyType._('ecdsa-sha2-nistp521-cert-v01@openssh.com', ecdsa521);
   static const ed25519Cert =
       SSHPubkeyType._('ssh-ed25519-cert-v01@openssh.com', ed25519);
+  static const mldsa44Ed25519Cert =
+      SSHPubkeyType._('ssh-mldsa44-ed25519-cert', mldsa44Ed25519);
   static const skEd25519Cert =
       SSHPubkeyType._('sk-ssh-ed25519-cert-v01@openssh.com', skEd25519);
   static const skEcdsa256Cert = SSHPubkeyType._(

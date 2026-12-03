@@ -7,6 +7,7 @@ import 'package:convert/convert.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:dartssh2/src/hostkey/hostkey_ecdsa.dart';
 import 'package:dartssh2/src/hostkey/hostkey_ed25519.dart';
+import 'package:dartssh2/src/hostkey/hostkey_mldsa44_ed25519.dart';
 import 'package:dartssh2/src/hostkey/hostkey_rsa.dart';
 import 'package:dartssh2/src/message/base.dart';
 import 'package:dartssh2/src/utils/bigint.dart';
@@ -290,6 +291,9 @@ class OpenSSHKeyPairs {
         case 'ssh-ed25519':
           keypairs.add(OpenSSHEd25519KeyPair.readFrom(reader));
           break;
+        case 'ssh-mldsa44-ed25519':
+          keypairs.add(OpenSSHMldsa44Ed25519KeyPair.readFrom(reader));
+          break;
         case 'ecdsa-sha2-nistp256':
         case 'ecdsa-sha2-nistp384':
         case 'ecdsa-sha2-nistp521':
@@ -544,6 +548,219 @@ class OpenSSHEd25519KeyPair with OpenSSHKeyPair {
 
     final signer = ed25519.SigningKey.fromValidBytes(privateKey);
     return SSHEd25519Signature(signer.sign(data).asTypedList.sublist(0, 64));
+  }
+
+  @override
+  void writeTo(SSHMessageWriter writer) {
+    writer.writeString(publicKey);
+    writer.writeString(privateKey);
+    writer.writeUtf8(comment);
+  }
+
+  @override
+  String toString() {
+    return '$runtimeType(comment: "$comment")';
+  }
+}
+
+/// Composite ML-DSA-44 + Ed25519 OpenSSH key pair (`ssh-mldsa44-ed25519`).
+///
+/// Matches OpenSSH 10.6 `ssh-mldsa-eddsa.c`:
+/// - [publicKey] is 1344 bytes: `mldsa44_pk[1312] || ed25519_pk[32]`.
+/// - [privateKey] is 64 bytes: `mldsa44_seed[32] || ed25519_seed[32]`.
+class OpenSSHMldsa44Ed25519KeyPair with OpenSSHKeyPair {
+  @override
+  final name = SSHMldsa44Ed25519PublicKey.type;
+
+  @override
+  final type = SSHMldsa44Ed25519PublicKey.type;
+
+  final Uint8List publicKey;
+
+  final Uint8List privateKey;
+
+  final String comment;
+
+  OpenSSHMldsa44Ed25519KeyPair(this.publicKey, this.privateKey, this.comment) {
+    if (publicKey.length != mldsa44Ed25519PublicKeyLength) {
+      throw ArgumentError.value(
+        publicKey.length,
+        'publicKey.length',
+        'must be $mldsa44Ed25519PublicKeyLength bytes',
+      );
+    }
+    if (privateKey.length != mldsa44Ed25519PrivateKeyLength) {
+      throw ArgumentError.value(
+        privateKey.length,
+        'privateKey.length',
+        'must be $mldsa44Ed25519PrivateKeyLength bytes',
+      );
+    }
+  }
+
+  /// Generates a fresh composite key pair using [sshCryptoBackend] for the
+  /// ML-DSA-44 component.
+  static OpenSSHMldsa44Ed25519KeyPair generate({
+    String comment = '',
+    Random? random,
+  }) {
+    final rng = random ?? Random.secure();
+    final mldsaSeed = Uint8List.fromList(
+      List<int>.generate(mldsa44SeedLength, (_) => rng.nextInt(256)),
+    );
+    final ed25519Seed = Uint8List.fromList(
+      List<int>.generate(ed25519SeedLength, (_) => rng.nextInt(256)),
+    );
+    try {
+      return fromSeeds(
+        mldsaSeed: mldsaSeed,
+        ed25519Seed: ed25519Seed,
+        comment: comment,
+      );
+    } finally {
+      mldsaSeed.fillRange(0, mldsaSeed.length, 0);
+      ed25519Seed.fillRange(0, ed25519Seed.length, 0);
+    }
+  }
+
+  /// Derives a composite key pair deterministically from 32-byte component
+  /// seeds.
+  static OpenSSHMldsa44Ed25519KeyPair fromSeeds({
+    required Uint8List mldsaSeed,
+    required Uint8List ed25519Seed,
+    String comment = '',
+  }) {
+    if (mldsaSeed.length != mldsa44SeedLength) {
+      throw ArgumentError.value(
+        mldsaSeed.length,
+        'mldsaSeed.length',
+        'must be $mldsa44SeedLength bytes',
+      );
+    }
+    if (ed25519Seed.length != ed25519SeedLength) {
+      throw ArgumentError.value(
+        ed25519Seed.length,
+        'ed25519Seed.length',
+        'must be $ed25519SeedLength bytes',
+      );
+    }
+    final mldsaPk = sshCryptoBackend?.mlDsa44PublicKeyFromSeed(mldsaSeed);
+    if (mldsaPk == null) {
+      throw UnsupportedError(
+        'ssh-mldsa44-ed25519 key generation requires an SSHCryptoBackend with '
+        'ML-DSA-44 support',
+      );
+    }
+    if (mldsaPk.length != mldsa44PublicKeyLength) {
+      throw StateError(
+        'SSHCryptoBackend.mlDsa44PublicKeyFromSeed returned '
+        '${mldsaPk.length} bytes, expected $mldsa44PublicKeyLength',
+      );
+    }
+    final ed25519Pk =
+        ed25519.SigningKey(seed: ed25519Seed).verifyKey.asTypedList;
+    final publicKey = Uint8List(mldsa44Ed25519PublicKeyLength)
+      ..setRange(0, mldsa44PublicKeyLength, mldsaPk)
+      ..setRange(
+        mldsa44PublicKeyLength,
+        mldsa44Ed25519PublicKeyLength,
+        ed25519Pk,
+      );
+    final privateKey = Uint8List(mldsa44Ed25519PrivateKeyLength)
+      ..setRange(0, mldsa44SeedLength, mldsaSeed)
+      ..setRange(
+        mldsa44SeedLength,
+        mldsa44Ed25519PrivateKeyLength,
+        ed25519Seed,
+      );
+    return OpenSSHMldsa44Ed25519KeyPair(publicKey, privateKey, comment);
+  }
+
+  factory OpenSSHMldsa44Ed25519KeyPair.readFrom(SSHMessageReader reader) {
+    final publicKey = reader.readString();
+    final privateKey = reader.readString();
+    final comment = reader.readUtf8(allowMalformed: true);
+    if (publicKey.length != mldsa44Ed25519PublicKeyLength) {
+      throw FormatException(
+        'Invalid ssh-mldsa44-ed25519 public key length: ${publicKey.length}',
+      );
+    }
+    if (privateKey.length != mldsa44Ed25519PrivateKeyLength) {
+      throw FormatException(
+        'Invalid ssh-mldsa44-ed25519 private key length: ${privateKey.length}',
+      );
+    }
+    return OpenSSHMldsa44Ed25519KeyPair(publicKey, privateKey, comment);
+  }
+
+  @override
+  SSHHostKey toPublicKey() {
+    return SSHMldsa44Ed25519PublicKey(publicKey);
+  }
+
+  @override
+  SSHMldsa44Ed25519Signature sign(Uint8List data) {
+    final mPrime = buildMldsa44Ed25519MessageRepresentative(data);
+    final mldsaSeed = Uint8List.sublistView(privateKey, 0, mldsa44SeedLength);
+    final ed25519Seed = Uint8List.sublistView(
+      privateKey,
+      mldsa44SeedLength,
+      mldsa44Ed25519PrivateKeyLength,
+    );
+
+    final mldsaSig = sshCryptoBackend?.mlDsa44Sign(
+      mldsaSeed,
+      mPrime,
+      mldsa44Ed25519CompositeLabel,
+    );
+    if (mldsaSig == null) {
+      throw UnsupportedError(
+        'ssh-mldsa44-ed25519 signing requires an SSHCryptoBackend with '
+        'ML-DSA-44 support',
+      );
+    }
+    if (mldsaSig.length != mldsa44SignatureLength) {
+      throw StateError(
+        'SSHCryptoBackend.mlDsa44Sign returned ${mldsaSig.length} bytes, '
+        'expected $mldsa44SignatureLength',
+      );
+    }
+
+    final ed25519Pub = Uint8List.sublistView(
+      publicKey,
+      mldsa44PublicKeyLength,
+      mldsa44Ed25519PublicKeyLength,
+    );
+    final ed25519Key64 = Uint8List(64)
+      ..setRange(0, 32, ed25519Seed)
+      ..setRange(32, 64, ed25519Pub);
+    final Uint8List ed25519Sig;
+    try {
+      final nativeEd = sshCryptoBackend?.ed25519Sign(ed25519Key64, mPrime);
+      if (nativeEd != null) {
+        if (nativeEd.length != ed25519SignatureLength) {
+          throw StateError(
+            'SSHCryptoBackend.ed25519Sign returned ${nativeEd.length} bytes, '
+            'expected $ed25519SignatureLength',
+          );
+        }
+        ed25519Sig = nativeEd;
+      } else {
+        final signer = ed25519.SigningKey(seed: ed25519Seed);
+        ed25519Sig = signer.sign(mPrime).asTypedList.sublist(0, 64);
+      }
+    } finally {
+      ed25519Key64.fillRange(0, ed25519Key64.length, 0);
+    }
+
+    final combined = Uint8List(mldsa44Ed25519SignatureLength)
+      ..setRange(0, mldsa44SignatureLength, mldsaSig)
+      ..setRange(
+        mldsa44SignatureLength,
+        mldsa44Ed25519SignatureLength,
+        ed25519Sig,
+      );
+    return SSHMldsa44Ed25519Signature(combined);
   }
 
   @override

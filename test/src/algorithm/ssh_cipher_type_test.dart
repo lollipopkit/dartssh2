@@ -76,12 +76,14 @@ void main() {
   test('Default values are set correctly', () {
     final algorithms = SSHAlgorithms();
 
+    expect(SSHKexType.mlkem768x25519.name, 'mlkem768x25519-sha256');
     expect(SSHKexType.x25519Rfc.name, 'curve25519-sha256');
-    expect(algorithms.kex.toNameList().first, 'curve25519-sha256');
+    expect(algorithms.kex.toNameList().first, 'mlkem768x25519-sha256');
 
     expect(
         algorithms.kex,
         equals([
+          SSHKexType.mlkem768x25519,
           SSHKexType.x25519Rfc,
           SSHKexType.x25519,
           SSHKexType.nistp521,
@@ -95,6 +97,8 @@ void main() {
     expect(
         algorithms.hostkey,
         equals([
+          SSHHostkeyType.mldsa44Ed25519Cert,
+          SSHHostkeyType.mldsa44Ed25519,
           SSHHostkeyType.ed25519Cert,
           SSHHostkeyType.ed25519,
           SSHHostkeyType.ecdsa521Cert,

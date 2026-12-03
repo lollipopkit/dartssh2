@@ -5,8 +5,10 @@ import 'dart:typed_data';
 
 import 'package:dartssh2/src/hostkey/hostkey_cert.dart';
 import 'package:dartssh2/src/hostkey/hostkey_ecdsa.dart';
+import 'package:dartssh2/src/hostkey/hostkey_mldsa44_ed25519.dart';
 import 'package:dartssh2/src/hostkey/hostkey_rsa.dart';
 import 'package:dartssh2/src/kex/kex_dh.dart';
+import 'package:dartssh2/src/kex/kex_mlkem768_x25519.dart';
 import 'package:dartssh2/src/kex/kex_nist.dart';
 import 'package:dartssh2/src/kex/kex_x25519.dart';
 import 'package:dartssh2/src/ssh_algorithm.dart';
@@ -124,6 +126,15 @@ class SSHTransport {
 
   final _doneCompleter = Completer<void>();
 
+  /// The backend this connection negotiates and runs its key exchange with,
+  /// taken once so a backend installed later only affects later connections.
+  final SSHCryptoBackend? _kexBackend = sshCryptoBackend;
+
+  /// The key exchange and host key algorithms our KEXINIT offered this round:
+  /// what selection picks from, so it cannot choose one that was not offered.
+  List<SSHKexType>? _offeredKex;
+  List<SSHHostkeyType>? _offeredHostkey;
+
   /// Contains unprocessed data from the socket.
   final _buffer = ChunkBuffer();
 
@@ -222,6 +233,10 @@ class SSHTransport {
   /// Shared secret derived from the key exchange process. Kept to derive the
   /// cipher IV, cipher key and MAC key.
   BigInt? _sharedSecret;
+
+  /// Raw string-encoded shared secret for hybrid PQ/T key exchanges (RFC 10042).
+  /// Mutually exclusive with [_sharedSecret].
+  Uint8List? _sharedSecretBytes;
 
   /// A [BlockCipher] to encrypt data sent to the other side.
   BlockCipher? _encryptCipher;
@@ -491,9 +506,24 @@ class SSHTransport {
     return nonce;
   }
 
+  void _clearEphemeralKexSecrets() {
+    final kex = _kex;
+    if (kex is SSHKexMlKem768X25519) {
+      kex.clear();
+    }
+    _kex = null;
+    final secretBytes = _sharedSecretBytes;
+    if (secretBytes != null) {
+      secretBytes.fillRange(0, secretBytes.length, 0);
+      _sharedSecretBytes = null;
+    }
+    _sharedSecret = null;
+  }
+
   void close() {
     printDebug?.call('SSHTransport.close');
     if (isClosed) return;
+    _clearEphemeralKexSecrets();
     _socketSubscription?.cancel();
     _socketSubscription = null;
     _reKeyTimer?.cancel();
@@ -506,6 +536,7 @@ class SSHTransport {
   void closeWithError(SSHError error, [StackTrace? stackTrace]) {
     printDebug?.call('SSHTransport.closeWithError $error');
     if (isClosed) return;
+    _clearEphemeralKexSecrets();
     _socketSubscription?.cancel();
     _socketSubscription = null;
     _localAead = _remoteAead = null;
@@ -1260,7 +1291,8 @@ class SSHTransport {
   Uint8List _deriveKey(SSHDeriveKeyType keyType, int keySize) {
     return SSHKexUtils.deriveKey(
       digest: _kexType!.createDigest(),
-      sharedSecret: _sharedSecret!,
+      sharedSecret: _sharedSecret,
+      sharedSecretBytes: _sharedSecretBytes,
       exchangeHash: _exchangeHash!,
       keyType: keyType,
       sessionId: _sessionId!,
@@ -1385,6 +1417,10 @@ class SSHTransport {
         final publicKey = SSHEd25519PublicKey.decode(keyBytes);
         final signature = SSHEd25519Signature.decode(signatureBytes);
         return publicKey.verify(exchangeHash, signature);
+      case SSHHostkeyType.mldsa44Ed25519:
+        final publicKey = SSHMldsa44Ed25519PublicKey.decode(keyBytes);
+        final signature = SSHMldsa44Ed25519Signature.decode(signatureBytes);
+        return publicKey.verify(exchangeHash, signature);
       case SSHHostkeyType.rsaSha1:
       case SSHHostkeyType.rsaSha256:
       case SSHHostkeyType.rsaSha512:
@@ -1404,6 +1440,22 @@ class SSHTransport {
     }
   }
 
+  List<SSHKexType> get _supportedKexAlgorithms {
+    final hasMlKem = _kexBackend?.supportsMlKem768 ?? false;
+    return [
+      for (final alg in algorithms.kex)
+        if (!alg.requiresMlKem768 || hasMlKem) alg,
+    ];
+  }
+
+  List<SSHHostkeyType> get _supportedHostkeyAlgorithms {
+    final hasMlDsa = _kexBackend?.supportsMlDsa44 ?? false;
+    return [
+      for (final alg in algorithms.hostkey)
+        if (!alg.requiresMlDsa44 || hasMlDsa) alg,
+    ];
+  }
+
   void _sendKexInit() {
     printDebug?.call('SSHTransport._sendKexInit');
 
@@ -1417,7 +1469,9 @@ class SSHTransport {
     _kexInProgress = true;
     _sentKexInit = true;
 
-    final kexAlgorithms = algorithms.kex.toNameList();
+    final offeredKex = _offeredKex = _supportedKexAlgorithms;
+    final offeredHostkey = _offeredHostkey = _supportedHostkeyAlgorithms;
+    final kexAlgorithms = offeredKex.toNameList();
     // RFC 8308 §2.1: advertise `ext-info-c` in the initial client KEXINIT only.
     if (isClient &&
         _sessionId == null &&
@@ -1428,7 +1482,7 @@ class SSHTransport {
     final message = SSH_Message_KexInit(
       kexAlgorithms: kexAlgorithms,
       // kexAlgorithms: ['curve25519-sha256'],
-      serverHostKeyAlgorithms: algorithms.hostkey.toNameList(),
+      serverHostKeyAlgorithms: offeredHostkey.toNameList(),
       encryptionClientToServer: algorithms.cipher.toNameList(),
       encryptionServerToClient: algorithms.cipher.toNameList(),
       macClientToServer: algorithms.mac.toNameList(),
@@ -1456,6 +1510,8 @@ class SSHTransport {
     if (kex is SSHKexDH) {
       message = SSH_Message_KexDH_Init(e: kex.e);
     } else if (kex is SSHKexECDH) {
+      message = SSH_Message_KexECDH_Init(kex.publicKey);
+    } else if (kex is SSHKexMlKem768X25519) {
       message = SSH_Message_KexECDH_Init(kex.publicKey);
     } else {
       throw StateError('No key exchange algorithm negotiated');
@@ -1627,12 +1683,12 @@ class SSHTransport {
     _remoteKexInit = payload;
 
     _kexType = SSHKexUtils.selectAlgorithm(
-      localAlgorithms: algorithms.kex,
+      localAlgorithms: _offeredKex!,
       remoteAlgorithms: message.kexAlgorithms,
       isServer: isServer,
     );
     _hostkeyType = SSHKexUtils.selectAlgorithm(
-      localAlgorithms: algorithms.hostkey,
+      localAlgorithms: _offeredHostkey!,
       remoteAlgorithms: message.serverHostKeyAlgorithms,
       isServer: isServer,
     );
@@ -1684,6 +1740,14 @@ class SSHTransport {
     printDebug?.call('SSHTransport._serverMacType: $_serverMacType');
 
     switch (_kexType) {
+      case SSHKexType.mlkem768x25519:
+        final kex = await SSHKexMlKem768X25519.createAsync(_kexBackend);
+        if (isClosed) {
+          kex.clear();
+          return;
+        }
+        _kex = kex;
+        break;
       case SSHKexType.x25519:
       case SSHKexType.x25519Rfc:
         _kex = await SSHKexX25519.createAsync();
@@ -1746,7 +1810,8 @@ class SSHTransport {
     late Uint8List hostSignature;
     late Uint8List serverKexKey;
     late Uint8List clientKexKey;
-    late BigInt sharedSecret;
+    BigInt? sharedSecret;
+    Uint8List? sharedSecretBytes;
 
     if (kex is SSHKexDH) {
       final message = kexType.isGroupExchange
@@ -1758,6 +1823,23 @@ class SSHTransport {
       serverKexKey = encodeBigInt(message.f);
       clientKexKey = encodeBigInt(kex.e);
       sharedSecret = await kex.computeSecretAsync(message.f);
+    } else if (kex is SSHKexMlKem768X25519) {
+      try {
+        final message = SSH_Message_KexECDH_Reply.decode(payload);
+        printTrace?.call('<- $socket: $message');
+        hostkey = message.hostPublicKey;
+        hostSignature = message.signature;
+        serverKexKey = message.ecdhPublicKey;
+        clientKexKey = kex.publicKey;
+        final secret = await kex.computeSecretAsync(message.ecdhPublicKey);
+        if (isClosed) {
+          secret.fillRange(0, secret.length, 0);
+          return;
+        }
+        sharedSecretBytes = secret;
+      } finally {
+        kex.clear();
+      }
     } else if (kex is SSHKexECDH) {
       final message = SSH_Message_KexECDH_Reply.decode(payload);
       printTrace?.call('<- $socket: $message');
@@ -1776,80 +1858,93 @@ class SSHTransport {
       throw UnimplementedError('$kex');
     }
 
-    final exchangeHash = SSHKexUtils.computeExchangeHash(
-      digest: _kexType!.createDigest(),
-      groupExchange: kexType.isGroupExchange ? kex as SSHKexDH : null,
-      clientVersion: _localVersion,
-      serverVersion: _remoteVersion!,
-      clientKexInit: _localKexInit,
-      serverKexInit: _remoteKexInit,
-      hostKey: hostkey,
-      clientPublicKey: clientKexKey,
-      serverPublicKey: serverKexKey,
-      sharedSecret: sharedSecret,
-    );
-
-    // A certificate is the host key the exchange hash covers; the key inside
-    // it signs the exchange, and is the one the user is asked to trust — so a
-    // pin taken on the plain key holds when the server starts offering a
-    // certificate for it, and the fingerprint is the one OpenSSH prints.
     final hostkeyType = _hostkeyType!;
     var hostPublicKey = hostkey;
     var certified = false;
-    if (hostkeyType.isCertificate) {
-      final SSHHostCertificate certificate;
-      try {
-        certificate = SSHHostCertificate.decode(hostkey);
-      } on SSHHostkeyError {
-        rethrow;
-      } catch (e) {
-        throw SSHHostkeyError('Malformed host certificate: $e');
-      }
-      hostPublicKey = certificate.publicKey;
-      final keyType = SSHHostKey.getType(hostPublicKey);
-      final expected = switch (hostkeyType.keyType) {
-        SSHHostkeyType.rsaSha1 ||
-        SSHHostkeyType.rsaSha256 ||
-        SSHHostkeyType.rsaSha512 =>
-          SSHRsaPublicKey.type,
-        final plain => plain.name,
-      };
-      if (keyType != expected) {
-        throw SSHHostkeyError(
-          'Host certificate ${certificate.type} does not match $hostkeyType',
-        );
-      }
-      // The first exchange only. A re-key has the key compared below, and a
-      // certificate that expires during a session does not end it.
-      final trust = hostCertificateTrust;
-      if (!_hostkeyVerified && !disableHostkeyVerification && trust != null) {
-        certified = _certifiedBy(certificate, trust);
-      }
-    }
-
-    if (!disableHostkeyVerification) {
-      final verified = _verifyHostkey(
-        type: hostkeyType.keyType,
-        keyBytes: hostPublicKey,
-        signatureBytes: hostSignature,
-        exchangeHash: exchangeHash,
+    // The local secret is ours to wipe until the transport owns it; from then
+    // on it lives until both directions have derived their keys, and a close
+    // clears it.
+    var secretOwned = false;
+    try {
+      final exchangeHash = SSHKexUtils.computeExchangeHash(
+        digest: _kexType!.createDigest(),
+        groupExchange: kexType.isGroupExchange ? kex as SSHKexDH : null,
+        clientVersion: _localVersion,
+        serverVersion: _remoteVersion!,
+        clientKexInit: _localKexInit,
+        serverKexInit: _remoteKexInit,
+        hostKey: hostkey,
+        clientPublicKey: clientKexKey,
+        serverPublicKey: serverKexKey,
+        sharedSecret: sharedSecret,
+        sharedSecretBytes: sharedSecretBytes,
       );
 
-      if (!verified) {
-        throw SSHHostkeyError('Signature verification failed');
+      // A certificate is the host key the exchange hash covers; the key inside
+      // it signs the exchange, and is the one the user is asked to trust — so a
+      // pin taken on the plain key holds when the server starts offering a
+      // certificate for it, and the fingerprint is the one OpenSSH prints.
+      if (hostkeyType.isCertificate) {
+        final SSHHostCertificate certificate;
+        try {
+          certificate = SSHHostCertificate.decode(hostkey);
+        } on SSHHostkeyError {
+          rethrow;
+        } catch (e) {
+          throw SSHHostkeyError('Malformed host certificate: $e');
+        }
+        hostPublicKey = certificate.publicKey;
+        final keyType = SSHHostKey.getType(hostPublicKey);
+        final expected = switch (hostkeyType.keyType) {
+          SSHHostkeyType.rsaSha1 ||
+          SSHHostkeyType.rsaSha256 ||
+          SSHHostkeyType.rsaSha512 =>
+            SSHRsaPublicKey.type,
+          final plain => plain.name,
+        };
+        if (keyType != expected) {
+          throw SSHHostkeyError(
+            'Host certificate ${certificate.type} does not match $hostkeyType',
+          );
+        }
+        // The first exchange only. A re-key has the key compared below, and a
+        // certificate that expires during a session does not end it.
+        final trust = hostCertificateTrust;
+        if (!_hostkeyVerified && !disableHostkeyVerification && trust != null) {
+          certified = _certifiedBy(certificate, trust);
+        }
       }
-    } else {
-      _hostkeyVerified = true;
-    }
 
-    _exchangeHash = exchangeHash;
-    _binding ??= SSHSessionBinding(
-      hostKey: hostkey,
-      sessionId: exchangeHash,
-      signature: hostSignature,
-    );
-    _sessionId ??= exchangeHash;
-    _sharedSecret = sharedSecret;
+      if (!disableHostkeyVerification) {
+        final verified = _verifyHostkey(
+          type: hostkeyType.keyType,
+          keyBytes: hostPublicKey,
+          signatureBytes: hostSignature,
+          exchangeHash: exchangeHash,
+        );
+
+        if (!verified) {
+          throw SSHHostkeyError('Signature verification failed');
+        }
+      } else {
+        _hostkeyVerified = true;
+      }
+
+      _exchangeHash = exchangeHash;
+      _binding ??= SSHSessionBinding(
+        hostKey: hostkey,
+        sessionId: exchangeHash,
+        signature: hostSignature,
+      );
+      _sessionId ??= exchangeHash;
+      _sharedSecret = sharedSecret;
+      _sharedSecretBytes = sharedSecretBytes;
+      secretOwned = true;
+    } finally {
+      if (!secretOwned) {
+        sharedSecretBytes?.fillRange(0, sharedSecretBytes.length, 0);
+      }
+    }
 
     if (_hostkeyVerified) {
       // A re-key: the host is the one already verified, or nothing is.
@@ -1891,6 +1986,7 @@ class SSHTransport {
     }
 
     final verified = await handler(hostkeyType.keyType.name, fingerprint);
+    if (isClosed) return;
     if (!verified) {
       closeWithError(SSHHostkeyError('Hostkey verification failed by user'));
       return;
@@ -1966,7 +2062,7 @@ class SSHTransport {
     // Key exchange round finished.
     _kexInProgress = false;
     _sentKexInit = false;
-    _kex = null;
+    _clearEphemeralKexSecrets();
 
     // Flush any pending packets
     final pending = List<Uint8List>.from(_rekeyPendingPackets);
