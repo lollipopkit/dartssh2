@@ -21,8 +21,8 @@ class SSHKexNist implements SSHKexECDH {
   /// The length of the shared secret in bits.
   final int secretBits;
 
-  /// Secret random number.
-  late final BigInt privateKey;
+  /// Secret random number; released by [clear].
+  BigInt? _privateKey;
 
   /// Fixed-width big-endian private scalar bytes for native backends and
   /// explicit wiping.
@@ -30,6 +30,15 @@ class SSHKexNist implements SSHKexECDH {
 
   final SSHCryptoBackend? _backend;
   var _cleared = false;
+
+  /// Secret random number. Throws [StateError] after [clear].
+  BigInt get privateKey {
+    final key = _privateKey;
+    if (_cleared || key == null) {
+      throw StateError('ECDH key exchange secrets have already been cleared');
+    }
+    return key;
+  }
 
   /// Public key (uncompressed SEC1: `0x04 || X || Y`).
   @override
@@ -46,20 +55,22 @@ class SSHKexNist implements SSHKexECDH {
     required this.secretBits,
     SSHCryptoBackend? backend,
   }) : _backend = backend ?? sshCryptoBackend {
-    privateKey = _generatePrivateKey();
-    _privateKeyBytes = _bigIntToFixedBytes(privateKey, secretByteLength);
-    final c = curve.G * privateKey;
+    final key = _generatePrivateKey();
+    _privateKey = key;
+    _privateKeyBytes = _bigIntToFixedBytes(key, secretByteLength);
+    final c = curve.G * key;
     publicKey = c!.getEncoded(false);
   }
 
   SSHKexNist._({
     required this.curve,
     required this.secretBits,
-    required this.privateKey,
+    required BigInt privateKey,
     required Uint8List privateKeyBytes,
     required this.publicKey,
     SSHCryptoBackend? backend,
-  })  : _privateKeyBytes = privateKeyBytes,
+  })  : _privateKey = privateKey,
+        _privateKeyBytes = privateKeyBytes,
         _backend = backend;
 
   SSHKexNist.p256({SSHCryptoBackend? backend})
@@ -123,19 +134,22 @@ class SSHKexNist implements SSHKexECDH {
     );
   }
 
-  /// Wipes ephemeral private key bytes after key exchange completes or fails.
+  /// Wipes ephemeral private key bytes and releases the scalar reference
+  /// after key exchange completes or fails.
   void clear() {
     _cleared = true;
     _privateKeyBytes.fillRange(0, _privateKeyBytes.length, 0);
+    _privateKey = null;
   }
 
   /// Compute shared secret as an integer (RFC 5656 standalone ECDH).
   @override
   BigInt computeSecret(Uint8List remotePubilcKey) {
-    if (_cleared) {
+    final key = _privateKey;
+    if (_cleared || key == null) {
       throw StateError('ECDH key exchange secrets have already been cleared');
     }
-    return _computeNistSecretSync(curve, privateKey, remotePubilcKey);
+    return _computeNistSecretSync(curve, key, remotePubilcKey);
   }
 
   Future<BigInt> computeSecretAsync(Uint8List remotePublicKey) async {
@@ -152,7 +166,8 @@ class SSHKexNist implements SSHKexECDH {
   /// `mlkem1024nistp384-sha384`), which hash the fixed-width byte array rather
   /// than an mpint.
   Future<Uint8List> computeRawSecretAsync(Uint8List remotePublicKey) async {
-    if (_cleared) {
+    final key = _privateKey;
+    if (_cleared || key == null) {
       throw StateError('ECDH key exchange secrets have already been cleared');
     }
     final width = secretByteLength;
@@ -173,7 +188,7 @@ class SSHKexNist implements SSHKexECDH {
     final curveName = _getNameByCurve(curve);
     final secret = await sshCompute(
       _computeNistSecret,
-      (curveName, privateKey, remotePublicKey),
+      (curveName, key, remotePublicKey),
     );
     return _bigIntToFixedBytes(secret, width);
   }

@@ -1,5 +1,24 @@
+import 'dart:typed_data';
+
+import 'package:dartssh2/src/algorithm/ssh_crypto_backend.dart';
 import 'package:dartssh2/src/kex/kex_nist.dart';
+import 'package:dartssh2/src/utils/bigint.dart';
+import 'package:pointycastle/ecc/curves/secp256r1.dart';
 import 'package:test/test.dart';
+
+class _FakeEcdhBackend extends SSHCryptoBackend {
+  Uint8List? lastPrivBytes;
+
+  @override
+  (Uint8List, Uint8List)? ecdhKeyPair(String curveId) {
+    if (curveId != 'nistp256') return null;
+    final privBytes = Uint8List(32)..[31] = 7;
+    final pubBytes =
+        (ECCurve_secp256r1().G * BigInt.from(7))!.getEncoded(false);
+    lastPrivBytes = privBytes;
+    return (privBytes, pubBytes);
+  }
+}
 
 void main() {
   test('SSHKexECDH.nistp256', () {
@@ -65,6 +84,50 @@ void main() {
           reason: 'Private key should not be zero.');
       expect(privateKey < kex.curve.n, isTrue,
           reason: 'Private key should be less than curve order.');
+    });
+
+    test('clear releases privateKey on generated and native keypair paths',
+        () async {
+      final peer = SSHKexNist.p256();
+
+      // Sync generated-key path.
+      final syncKex = SSHKexNist.p256();
+      expect(syncKex.privateKey, isNot(equals(BigInt.zero)));
+      syncKex.clear();
+      expect(() => syncKex.privateKey, throwsStateError);
+      expect(() => syncKex.computeSecret(peer.publicKey), throwsStateError);
+      await expectLater(
+        syncKex.computeRawSecretAsync(peer.publicKey),
+        throwsStateError,
+      );
+
+      // Async generated-key path.
+      final asyncKex = await SSHKexNist.p256Async();
+      expect(asyncKex.privateKey, isNot(equals(BigInt.zero)));
+      asyncKex.clear();
+      expect(() => asyncKex.privateKey, throwsStateError);
+      expect(() => asyncKex.computeSecret(peer.publicKey), throwsStateError);
+      await expectLater(
+        asyncKex.computeRawSecretAsync(peer.publicKey),
+        throwsStateError,
+      );
+
+      // Native-keypair path.
+      final backend = _FakeEcdhBackend();
+      final nativeKex = await SSHKexNist.p256Async(backend: backend);
+      expect(
+        nativeKex.privateKey,
+        equals(decodeBigIntWithSign(1, backend.lastPrivBytes!)),
+      );
+      expect(nativeKex.privateKey, equals(BigInt.from(7)));
+      nativeKex.clear();
+      expect(backend.lastPrivBytes!.every((b) => b == 0), isTrue);
+      expect(() => nativeKex.privateKey, throwsStateError);
+      expect(() => nativeKex.computeSecret(peer.publicKey), throwsStateError);
+      await expectLater(
+        nativeKex.computeRawSecretAsync(peer.publicKey),
+        throwsStateError,
+      );
     });
   });
 
