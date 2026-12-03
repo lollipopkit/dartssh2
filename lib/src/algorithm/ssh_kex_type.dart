@@ -12,6 +12,48 @@ class SSHKexType extends SSHAlgorithm {
     isHybrid: true,
   );
 
+  /// RFC 10042 hybrid ML-KEM-1024 + NIST P-384 key exchange (SHA-384).
+  ///
+  /// Offered only when an [SSHCryptoBackend] with
+  /// [SSHCryptoBackend.supportsMlKem1024] is installed.
+  static const mlkem1024nistp384 = SSHKexType._(
+    name: 'mlkem1024nistp384-sha384',
+    digestFactory: SHA384Digest.new,
+    isHybrid: true,
+  );
+
+  /// RFC 10042 hybrid ML-KEM-768 + NIST P-256 key exchange (SHA-256).
+  ///
+  /// Offered only when an [SSHCryptoBackend] with
+  /// [SSHCryptoBackend.supportsMlKem768] is installed.
+  static const mlkem768nistp256 = SSHKexType._(
+    name: 'mlkem768nistp256-sha256',
+    digestFactory: SHA256Digest.new,
+    isHybrid: true,
+  );
+
+  /// OpenSSH hybrid Streamlined NTRU Prime 761 + X25519 key exchange (SHA-512),
+  /// IANA-registered name (OpenSSH 9.9+).
+  ///
+  /// Offered only when an [SSHCryptoBackend] with
+  /// [SSHCryptoBackend.supportsSntrup761] is installed.
+  static const sntrup761x25519 = SSHKexType._(
+    name: 'sntrup761x25519-sha512',
+    digestFactory: SHA512Digest.new,
+    isHybrid: true,
+  );
+
+  /// OpenSSH hybrid Streamlined NTRU Prime 761 + X25519 key exchange (SHA-512),
+  /// OpenSSH vendor-scoped name (OpenSSH 8.5+).
+  ///
+  /// Offered only when an [SSHCryptoBackend] with
+  /// [SSHCryptoBackend.supportsSntrup761] is installed.
+  static const sntrup761x25519Openssh = SSHKexType._(
+    name: 'sntrup761x25519-sha512@openssh.com',
+    digestFactory: SHA512Digest.new,
+    isHybrid: true,
+  );
+
   static const x25519 = SSHKexType._(
     name: 'curve25519-sha256@libssh.org',
     digestFactory: SHA256Digest.new,
@@ -68,6 +110,11 @@ class SSHKexType extends SSHAlgorithm {
     digestFactory: SHA512Digest.new,
   );
 
+  static const dh18Sha512 = SSHKexType._(
+    name: 'diffie-hellman-group18-sha512',
+    digestFactory: SHA512Digest.new,
+  );
+
   static const dh1Sha1 = SSHKexType._(
     name: 'diffie-hellman-group1-sha1',
     digestFactory: SHA1Digest.new,
@@ -89,10 +136,16 @@ class SSHKexType extends SSHAlgorithm {
   final bool isGroupExchange;
 
   /// Whether this key exchange encodes its shared secret `K` as an SSH
-  /// `string` rather than an `mpint` (RFC 10042 PQ/T hybrid KEX).
+  /// `string` rather than an `mpint` (RFC 10042 / OpenSSH PQ/T hybrid KEX).
   final bool isHybrid;
 
-  bool get requiresMlKem768 => this == mlkem768x25519;
+  bool get requiresMlKem768 =>
+      this == mlkem768x25519 || this == mlkem768nistp256;
+
+  bool get requiresMlKem1024 => this == mlkem1024nistp384;
+
+  bool get requiresSntrup761 =>
+      this == sntrup761x25519 || this == sntrup761x25519Openssh;
 
   Digest createDigest() => digestFactory();
 }

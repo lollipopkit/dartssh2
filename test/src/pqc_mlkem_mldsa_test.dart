@@ -6,13 +6,18 @@ import 'package:dartssh2/dartssh2.dart';
 import 'package:dartssh2/src/hostkey/hostkey_cert.dart';
 import 'package:dartssh2/src/hostkey/hostkey_ed25519.dart';
 import 'package:dartssh2/src/hostkey/hostkey_mldsa44_ed25519.dart';
+import 'package:dartssh2/src/kex/kex_dh.dart';
 import 'package:dartssh2/src/kex/kex_mlkem768_x25519.dart';
+import 'package:dartssh2/src/kex/kex_mlkem_nist.dart';
+import 'package:dartssh2/src/kex/kex_nist.dart';
+import 'package:dartssh2/src/kex/kex_sntrup761_x25519.dart';
 import 'package:dartssh2/src/kex/kex_x25519.dart';
 import 'package:dartssh2/src/message/base.dart';
 import 'package:dartssh2/src/ssh_kex_utils.dart';
 import 'package:dartssh2/src/ssh_transport.dart';
 import 'package:pinenacl/ed25519.dart' as ed25519;
 import 'package:pointycastle/digests/sha256.dart';
+import 'package:pointycastle/digests/sha384.dart';
 import 'package:pointycastle/digests/sha512.dart';
 import 'package:test/test.dart';
 
@@ -25,15 +30,21 @@ import 'package:test/test.dart';
 final class _MockPqcBackend extends SSHCryptoBackend {
   _MockPqcBackend({
     this.enableMlKem = true,
+    this.enableMlKem1024 = true,
+    this.enableSntrup761 = true,
     this.enableMlDsa = true,
     this.forceMlDsaVerifyResult,
     this.overrideX25519Secret,
+    this.overrideEcdhSecret,
   });
 
   final bool enableMlKem;
+  final bool enableMlKem1024;
+  final bool enableSntrup761;
   final bool enableMlDsa;
   final bool? forceMlDsaVerifyResult;
   final Uint8List? overrideX25519Secret;
+  final Uint8List? overrideEcdhSecret;
 
   Uint8List? lastSignContext;
   Uint8List? lastVerifyContext;
@@ -97,6 +108,90 @@ final class _MockPqcBackend extends SSHCryptoBackend {
     }
     return _expand(
         32, 0x04, [_encapsulationKeyOf(decapsulationKey), ciphertext]);
+  }
+
+  static Uint8List _mlKem1024EkOf(Uint8List decapsulationKey) =>
+      _expand(1568, 0x22, [decapsulationKey]);
+
+  @override
+  bool get supportsMlKem1024 => enableMlKem1024;
+
+  @override
+  (Uint8List, Uint8List)? mlKem1024KeyPair() {
+    if (!enableMlKem1024) return null;
+    final seed = Uint8List.fromList(List<int>.generate(32, (i) => i + 17));
+    final dk = _expand(64, 0x21, [seed]);
+    return (dk, _mlKem1024EkOf(dk));
+  }
+
+  @override
+  (Uint8List, Uint8List)? mlKem1024Encapsulate(Uint8List encapsulationKey) {
+    if (!enableMlKem1024) return null;
+    if (encapsulationKey.length != 1568) {
+      throw ArgumentError('bad mlkem1024 ek length');
+    }
+    final ct = _expand(1568, 0x23, [encapsulationKey]);
+    final ss = _expand(32, 0x24, [encapsulationKey, ct]);
+    return (ct, ss);
+  }
+
+  @override
+  Uint8List? mlKem1024Decapsulate(
+    Uint8List decapsulationKey,
+    Uint8List ciphertext,
+  ) {
+    if (!enableMlKem1024) return null;
+    if (ciphertext.length != 1568) {
+      throw ArgumentError('bad mlkem1024 ct length');
+    }
+    return _expand(32, 0x24, [_mlKem1024EkOf(decapsulationKey), ciphertext]);
+  }
+
+  static Uint8List _sntrup761EkOf(Uint8List decapsulationKey) =>
+      _expand(1158, 0x32, [decapsulationKey]);
+
+  @override
+  bool get supportsSntrup761 => enableSntrup761;
+
+  @override
+  (Uint8List, Uint8List)? sntrup761KeyPair() {
+    if (!enableSntrup761) return null;
+    final seed = Uint8List.fromList(List<int>.generate(32, (i) => i + 33));
+    final dk = _expand(1763, 0x31, [seed]);
+    return (dk, _sntrup761EkOf(dk));
+  }
+
+  @override
+  (Uint8List, Uint8List)? sntrup761Encapsulate(Uint8List encapsulationKey) {
+    if (!enableSntrup761) return null;
+    if (encapsulationKey.length != 1158) {
+      throw ArgumentError('bad sntrup761 ek length');
+    }
+    final ct = _expand(1039, 0x33, [encapsulationKey]);
+    final ss = _expand(32, 0x34, [encapsulationKey, ct]);
+    return (ct, ss);
+  }
+
+  @override
+  Uint8List? sntrup761Decapsulate(
+    Uint8List decapsulationKey,
+    Uint8List ciphertext,
+  ) {
+    if (!enableSntrup761) return null;
+    if (ciphertext.length != 1039) {
+      throw ArgumentError('bad sntrup761 ct length');
+    }
+    return _expand(32, 0x34, [_sntrup761EkOf(decapsulationKey), ciphertext]);
+  }
+
+  @override
+  Uint8List? ecdhSharedSecret(
+    String curveId,
+    Uint8List privateKey,
+    Uint8List peerPublicKey,
+  ) {
+    final override = overrideEcdhSecret;
+    return override == null ? null : Uint8List.fromList(override);
   }
 
   @override
@@ -775,6 +870,415 @@ void main() {
       expect(transport.isClosed, isTrue);
       expect(transport.encryptCipher, isNull);
       expect(transport.localMac, isNull);
+    });
+  });
+
+  group('RFC 10042 ML-KEM + NIST and OpenSSH sntrup761 KEX', () {
+    test('mlkem1024nistp384-sha384 accepts uncompressed and compressed replies',
+        () async {
+      final backend = _MockPqcBackend();
+      sshCryptoBackend = backend;
+
+      for (final compressed in [false, true]) {
+        final client =
+            await SSHKexMlKemNist.createMlKem1024NistP384Async(backend);
+        expect(client.publicKey.length, 1568 + 97);
+
+        final clientEk = client.publicKey.sublist(0, 1568);
+        final clientEcPub = client.publicKey.sublist(1568);
+        final (ct, kPq) = backend.mlKem1024Encapsulate(clientEk)!;
+
+        final serverEc = SSHKexNist.p384();
+        final kCl = await serverEc.computeRawSecretAsync(clientEcPub);
+        expect(kCl.length, 48);
+
+        final serverEcPoint = serverEc.curve.curve.decodePoint(
+          serverEc.publicKey,
+        )!;
+        final serverEcPub = serverEcPoint.getEncoded(compressed);
+        expect(serverEcPub.length, compressed ? 49 : 97);
+
+        final sReply = Uint8List(1568 + serverEcPub.length)
+          ..setRange(0, 1568, ct)
+          ..setRange(1568, 1568 + serverEcPub.length, serverEcPub);
+
+        final clientSecret = await client.computeSecretAsync(sReply);
+        final expected = SHA384Digest().process(
+          Uint8List(80)
+            ..setRange(0, 32, kPq)
+            ..setRange(32, 80, kCl),
+        );
+        expect(clientSecret, expected);
+        expect(clientSecret.length, 48);
+        client.clear();
+      }
+    });
+
+    test('mlkem768nistp256-sha256 round-trips and rejects malformed replies',
+        () async {
+      final backend = _MockPqcBackend();
+      sshCryptoBackend = backend;
+
+      final client = await SSHKexMlKemNist.createMlKem768NistP256Async(backend);
+      expect(client.publicKey.length, 1184 + 65);
+
+      final clientEk = client.publicKey.sublist(0, 1184);
+      final clientEcPub = client.publicKey.sublist(1184);
+      final (ct, kPq) = backend.mlKem768Encapsulate(clientEk)!;
+      final serverEc = SSHKexNist.p256();
+      final kCl = await serverEc.computeRawSecretAsync(clientEcPub);
+      expect(kCl.length, 32);
+
+      final sReply = Uint8List(1088 + 65)
+        ..setRange(0, 1088, ct)
+        ..setRange(1088, 1088 + 65, serverEc.publicKey);
+      final clientSecret = await client.computeSecretAsync(sReply);
+      final expected = SHA256Digest().process(
+        Uint8List(64)
+          ..setRange(0, 32, kPq)
+          ..setRange(32, 64, kCl),
+      );
+      expect(clientSecret, expected);
+
+      await expectLater(
+        client.computeSecretAsync(Uint8List(1088 + 64)),
+        throwsA(isA<SSHHandshakeError>()),
+      );
+      client.clear();
+    });
+
+    test('sntrup761x25519-sha512 round-trips and rejects malformed replies',
+        () async {
+      final backend = _MockPqcBackend();
+      sshCryptoBackend = backend;
+
+      final client = await SSHKexSntrup761X25519.createAsync(backend);
+      expect(client.publicKey.length, 1158 + 32);
+
+      final clientPk = client.publicKey.sublist(0, 1158);
+      final clientX25519Pub = client.publicKey.sublist(1158);
+      final (ct, kPq) = backend.sntrup761Encapsulate(clientPk)!;
+      final serverX25519 = SSHKexX25519();
+      final kCl = await serverX25519.computeRawSecretAsync(clientX25519Pub);
+
+      final sReply = Uint8List(1039 + 32)
+        ..setRange(0, 1039, ct)
+        ..setRange(1039, 1039 + 32, serverX25519.publicKey);
+      final clientSecret = await client.computeSecretAsync(sReply);
+      final expected = SHA512Digest().process(
+        Uint8List(64)
+          ..setRange(0, 32, kPq)
+          ..setRange(32, 64, kCl),
+      );
+      expect(clientSecret, expected);
+      expect(clientSecret.length, 64);
+
+      await expectLater(
+        client.computeSecretAsync(Uint8List(100)),
+        throwsA(isA<SSHHandshakeError>()),
+      );
+      client.clear();
+    });
+
+    test('SSHTransport filters ML-KEM-1024 and sntrup761 independently',
+        () async {
+      sshCryptoBackend = _MockPqcBackend(
+        enableMlKem: false,
+        enableMlKem1024: true,
+        enableSntrup761: false,
+        enableMlDsa: false,
+      );
+      final transport = SSHTransport(_NullSocket())
+        ..receivedVersion('SSH-2.0-TestServer');
+      final serverInit = SSH_Message_KexInit(
+        kexAlgorithms: [SSHKexType.mlkem1024nistp384.name],
+        serverHostKeyAlgorithms: [SSHHostkeyType.ed25519.name],
+        encryptionClientToServer: [SSHCipherType.aes128ctr.name],
+        encryptionServerToClient: [SSHCipherType.aes128ctr.name],
+        macClientToServer: [SSHMacType.hmacSha256.name],
+        macServerToClient: [SSHMacType.hmacSha256.name],
+        compressionClientToServer: const ['none'],
+        compressionServerToClient: const ['none'],
+        firstKexPacketFollows: false,
+      ).encode();
+      await transport.handleMessageKexInit(serverInit);
+      final clientInit = SSH_Message_KexInit.decode(transport.localKexInit!);
+      expect(clientInit.kexAlgorithms, contains('mlkem1024nistp384-sha384'));
+      expect(
+          clientInit.kexAlgorithms, isNot(contains('mlkem768x25519-sha256')));
+      expect(
+          clientInit.kexAlgorithms, isNot(contains('mlkem768nistp256-sha256')));
+      expect(
+          clientInit.kexAlgorithms, isNot(contains('sntrup761x25519-sha512')));
+      expect(
+        clientInit.kexAlgorithms,
+        isNot(contains('sntrup761x25519-sha512@openssh.com')),
+      );
+      expect(transport.kexPublicKey!.length, 1568 + 97);
+    });
+
+    test('diffie-hellman-group18-sha512 uses RFC 3526 8192-bit prime',
+        () async {
+      final alice = await SSHKexDH.group18Async();
+      final bob = await SSHKexDH.group18Async();
+      expect(alice.p.bitLength, 8192);
+      expect(alice.g, BigInt.two);
+      expect(
+        await alice.computeSecretAsync(bob.e),
+        await bob.computeSecretAsync(alice.e),
+      );
+    });
+
+    test('SSHKexNist rejects invalid peer point encodings and off-curve points',
+        () async {
+      sshCryptoBackend = null;
+      for (final curveName in ['p256', 'p384', 'p521']) {
+        final kex = await SSHKexNist.createAsync(curveName);
+        final peer = await SSHKexNist.createAsync(curveName);
+        final width = kex.secretByteLength;
+
+        // Empty and wrong length.
+        await expectLater(
+          kex.computeRawSecretAsync(Uint8List(0)),
+          throwsA(isA<SSHHandshakeError>()),
+        );
+        await expectLater(
+          kex.computeRawSecretAsync(Uint8List(10)),
+          throwsA(isA<SSHHandshakeError>()),
+        );
+        // Point at infinity (0x00).
+        await expectLater(
+          kex.computeRawSecretAsync(Uint8List.fromList([0x00])),
+          throwsA(isA<SSHHandshakeError>()),
+        );
+        // Hybrid encoding (0x06 / 0x07) must be rejected on both sync and async.
+        final hybrid = Uint8List.fromList(peer.publicKey)..[0] = 0x06;
+        expect(
+          () => kex.computeSecret(hybrid),
+          throwsA(isA<SSHHandshakeError>()),
+        );
+        await expectLater(
+          kex.computeRawSecretAsync(hybrid),
+          throwsA(isA<SSHHandshakeError>()),
+        );
+        // Off-curve uncompressed point: pointycastle alone does not check
+        // y^2 == x^3 + a*x + b (mod p), so we verify our explicit check catches it.
+        final offCurve = Uint8List.fromList(peer.publicKey)
+          ..[1 + 2 * width - 1] ^= 1;
+        expect(
+          () => kex.computeSecret(offCurve),
+          throwsA(isA<SSHHandshakeError>()),
+        );
+        await expectLater(
+          kex.computeRawSecretAsync(offCurve),
+          throwsA(isA<SSHHandshakeError>()),
+        );
+
+        kex.clear();
+        peer.clear();
+        expect(() => kex.computeSecret(peer.publicKey), throwsStateError);
+        await expectLater(
+          kex.computeRawSecretAsync(peer.publicKey),
+          throwsStateError,
+        );
+      }
+    });
+
+    test(
+        'SSHKexMlKemNist preserves leading zeroes in K_CL, rejects off-curve points, pins backend, and rejects reuse after clear',
+        () async {
+      final leadingZeroP384 = Uint8List(48)..[47] = 0x5a;
+      final backend = _MockPqcBackend(overrideEcdhSecret: leadingZeroP384);
+      sshCryptoBackend = backend;
+
+      final client =
+          await SSHKexMlKemNist.createMlKem1024NistP384Async(backend);
+      // Swap global backend away: pinned backend must still be used.
+      sshCryptoBackend = null;
+
+      final clientEk = client.publicKey.sublist(0, 1568);
+      final (ct, kPq) = backend.mlKem1024Encapsulate(clientEk)!;
+      final serverEc = SSHKexNist.p384();
+      final sReply = Uint8List(1568 + 97)
+        ..setRange(0, 1568, ct)
+        ..setRange(1568, 1568 + 97, serverEc.publicKey);
+      final secret = await client.computeSecretAsync(sReply);
+      final expected = SHA384Digest().process(
+        Uint8List(80)
+          ..setRange(0, 32, kPq)
+          ..setRange(32, 80, leadingZeroP384),
+      );
+      expect(secret, expected);
+      client.clear();
+      await expectLater(client.computeSecretAsync(sReply), throwsStateError);
+
+      // Pure-Dart ECDH path must reject off-curve server EC public keys.
+      final plainBackend = _MockPqcBackend();
+      final client2 =
+          await SSHKexMlKemNist.createMlKem1024NistP384Async(plainBackend);
+      final (ct2, _) = plainBackend
+          .mlKem1024Encapsulate(client2.publicKey.sublist(0, 1568))!;
+      final badEcPub = Uint8List.fromList(serverEc.publicKey)..[96] ^= 1;
+      final badReply = Uint8List(1568 + 97)
+        ..setRange(0, 1568, ct2)
+        ..setRange(1568, 1568 + 97, badEcPub);
+      await expectLater(
+        client2.computeSecretAsync(badReply),
+        throwsA(isA<SSHHandshakeError>()),
+      );
+      client2.clear();
+    });
+
+    test(
+        'SSHKexSntrup761X25519 rejects low-order X25519 peer key, pins backend, and rejects reuse after clear',
+        () async {
+      final fixedX25519 = Uint8List(32)..[31] = 0x77;
+      final backend = _MockPqcBackend(overrideX25519Secret: fixedX25519);
+      sshCryptoBackend = backend;
+
+      final client = await SSHKexSntrup761X25519.createAsync(backend);
+      sshCryptoBackend = null;
+
+      final clientPk = client.publicKey.sublist(0, 1158);
+      final (ct, kPq) = backend.sntrup761Encapsulate(clientPk)!;
+      final serverX25519 = SSHKexX25519();
+      final sReply = Uint8List(1039 + 32)
+        ..setRange(0, 1039, ct)
+        ..setRange(1039, 1039 + 32, serverX25519.publicKey);
+      final secret = await client.computeSecretAsync(sReply);
+      final expected = SHA512Digest().process(
+        Uint8List(64)
+          ..setRange(0, 32, kPq)
+          ..setRange(32, 64, fixedX25519),
+      );
+      expect(secret, expected);
+      client.clear();
+      await expectLater(client.computeSecretAsync(sReply), throwsStateError);
+
+      // Low-order all-zero X25519 peer public key must be rejected.
+      final plainBackend = _MockPqcBackend();
+      final client2 = await SSHKexSntrup761X25519.createAsync(plainBackend);
+      final (ct2, _) = plainBackend
+          .sntrup761Encapsulate(client2.publicKey.sublist(0, 1158))!;
+      final badReply = Uint8List(1039 + 32)
+        ..setRange(0, 1039, ct2)
+        ..setRange(1039, 1039 + 32, Uint8List(32));
+      await expectLater(
+        client2.computeSecretAsync(badReply),
+        throwsA(isA<SSHHandshakeError>()),
+      );
+      client2.clear();
+    });
+
+    test(
+        'SSHTransport completes full handshakes for mlkem1024nistp384, mlkem768nistp256, sntrup761, and rejects duplicate KEX_REPLY',
+        () async {
+      final backend = _MockPqcBackend();
+      sshCryptoBackend = backend;
+      final edSigning = ed25519.SigningKey.generate();
+      final hostKey = OpenSSHEd25519KeyPair(
+        Uint8List.fromList(edSigning.verifyKey.asTypedList),
+        Uint8List.fromList(edSigning.asTypedList),
+        'host',
+      );
+      final hostBlob = hostKey.toPublicKey().encode();
+
+      for (final kexType in [
+        SSHKexType.mlkem1024nistp384,
+        SSHKexType.mlkem768nistp256,
+        SSHKexType.sntrup761x25519,
+        SSHKexType.sntrup761x25519Openssh,
+      ]) {
+        final transport = SSHTransport(
+          _NullSocket(),
+          onVerifyHostKey: (_, __) => true,
+        )..receivedVersion('SSH-2.0-OpenSSH_10.6');
+        final serverKexInit = SSH_Message_KexInit(
+          kexAlgorithms: [kexType.name],
+          serverHostKeyAlgorithms: [SSHHostkeyType.ed25519.name],
+          encryptionClientToServer: [SSHCipherType.aes192ctr.name],
+          encryptionServerToClient: [SSHCipherType.aes192ctr.name],
+          macClientToServer: [SSHMacType.hmacSha256.name],
+          macServerToClient: [SSHMacType.hmacSha256.name],
+          compressionClientToServer: const ['none'],
+          compressionServerToClient: const ['none'],
+          firstKexPacketFollows: false,
+        ).encode();
+        await transport.handleMessageKexInit(serverKexInit);
+        final cInit = transport.kexPublicKey!;
+
+        late Uint8List sReply;
+        late Uint8List sharedSecret;
+        if (kexType == SSHKexType.mlkem1024nistp384) {
+          final (ct, kPq) =
+              backend.mlKem1024Encapsulate(cInit.sublist(0, 1568))!;
+          final srv = SSHKexNist.p384();
+          final kCl = await srv.computeRawSecretAsync(cInit.sublist(1568));
+          sReply = Uint8List(1568 + 97)
+            ..setRange(0, 1568, ct)
+            ..setRange(1568, 1568 + 97, srv.publicKey);
+          sharedSecret = SHA384Digest().process(
+            Uint8List(80)
+              ..setRange(0, 32, kPq)
+              ..setRange(32, 80, kCl),
+          );
+        } else if (kexType == SSHKexType.mlkem768nistp256) {
+          final (ct, kPq) =
+              backend.mlKem768Encapsulate(cInit.sublist(0, 1184))!;
+          final srv = SSHKexNist.p256();
+          final kCl = await srv.computeRawSecretAsync(cInit.sublist(1184));
+          sReply = Uint8List(1088 + 65)
+            ..setRange(0, 1088, ct)
+            ..setRange(1088, 1088 + 65, srv.publicKey);
+          sharedSecret = SHA256Digest().process(
+            Uint8List(64)
+              ..setRange(0, 32, kPq)
+              ..setRange(32, 64, kCl),
+          );
+        } else {
+          final (ct, kPq) =
+              backend.sntrup761Encapsulate(cInit.sublist(0, 1158))!;
+          final srv = SSHKexX25519();
+          final kCl = await srv.computeRawSecretAsync(cInit.sublist(1158));
+          sReply = Uint8List(1039 + 32)
+            ..setRange(0, 1039, ct)
+            ..setRange(1039, 1039 + 32, srv.publicKey);
+          sharedSecret = SHA512Digest().process(
+            Uint8List(64)
+              ..setRange(0, 32, kPq)
+              ..setRange(32, 64, kCl),
+          );
+        }
+
+        final exchangeHash = SSHKexUtils.computeExchangeHash(
+          digest: kexType.createDigest(),
+          clientVersion: transport.localVersion,
+          serverVersion: 'SSH-2.0-OpenSSH_10.6',
+          clientKexInit: transport.localKexInit!,
+          serverKexInit: serverKexInit,
+          hostKey: hostBlob,
+          clientPublicKey: cInit,
+          serverPublicKey: sReply,
+          sharedSecretBytes: sharedSecret,
+        );
+        final replyPayload = SSH_Message_KexECDH_Reply(
+          hostPublicKey: hostBlob,
+          ecdhPublicKey: sReply,
+          signature: hostKey.sign(exchangeHash).encode(),
+        ).encode();
+
+        await transport.handleMessageKexReply(replyPayload);
+        // A duplicate KEX_REPLY before NEWKEYS must be rejected rather than
+        // reusing cleared ephemeral secrets.
+        await expectLater(
+          transport.handleMessageKexReply(replyPayload),
+          throwsA(isA<SSHStateError>()),
+          reason: '${kexType.name} duplicate KEX_REPLY',
+        );
+        await transport.handleMessageNewKeys();
+        expect(transport.encryptCipher, isNotNull, reason: kexType.name);
+        expect(transport.decryptCipher, isNotNull, reason: kexType.name);
+      }
     });
   });
 }

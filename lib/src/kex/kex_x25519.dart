@@ -16,37 +16,60 @@ class SSHKexX25519 implements SSHKexECDH {
   @override
   final Uint8List publicKey;
 
-  factory SSHKexX25519() {
+  final SSHCryptoBackend? _backend;
+  var _cleared = false;
+
+  factory SSHKexX25519({SSHCryptoBackend? backend}) {
     final privateKey = randomBytes(32);
     final publicKey = _ScalarMult.scalseMultBase(privateKey);
     return SSHKexX25519._(
       privateKey: privateKey,
       publicKey: publicKey,
+      backend: backend ?? sshCryptoBackend,
     );
   }
 
-  SSHKexX25519._({required this.privateKey, required this.publicKey});
+  SSHKexX25519._({
+    required this.privateKey,
+    required this.publicKey,
+    SSHCryptoBackend? backend,
+  }) : _backend = backend;
 
   /// The isolate is what makes this async, and a backend removes the need
   /// for one: scalar multiplication is sub-millisecond in Dart, which is worth
   /// hiding behind `Isolate.run` and not worth spawning an isolate for once it
   /// is microseconds. The signature stays a `Future` so callers do not have to
   /// know which happened.
-  static Future<SSHKexX25519> createAsync() async {
-    final native = sshCryptoBackend?.x25519KeyPair();
+  static Future<SSHKexX25519> createAsync({SSHCryptoBackend? backend}) async {
+    final pinned = backend ?? sshCryptoBackend;
+    final native = pinned?.x25519KeyPair();
     if (native != null) {
-      return SSHKexX25519._(privateKey: native.$1, publicKey: native.$2);
+      return SSHKexX25519._(
+        privateKey: native.$1,
+        publicKey: native.$2,
+        backend: pinned,
+      );
     }
     final (privateKey, publicKey) =
         await sshCompute(_computeX25519KeyPair, null);
     return SSHKexX25519._(
       privateKey: privateKey,
       publicKey: publicKey,
+      backend: pinned,
     );
+  }
+
+  /// Wipes ephemeral private key bytes after key exchange completes or fails.
+  void clear() {
+    _cleared = true;
+    privateKey.fillRange(0, privateKey.length, 0);
   }
 
   @override
   BigInt computeSecret(Uint8List remotePublicKey) {
+    if (_cleared) {
+      throw StateError('X25519 key exchange secrets have already been cleared');
+    }
     return _secretFrom(_ScalarMult.scalseMult(privateKey, remotePublicKey));
   }
 
@@ -63,13 +86,16 @@ class SSHKexX25519 implements SSHKexECDH {
   /// Needed by hybrid key exchanges such as `mlkem768x25519-sha256` (RFC
   /// 10042), which hash the fixed-width 32-byte `K_CL` rather than an mpint.
   Future<Uint8List> computeRawSecretAsync(Uint8List remotePublicKey) async {
+    if (_cleared) {
+      throw StateError('X25519 key exchange secrets have already been cleared');
+    }
     // Checked here and not only in `_ScalarMult`, which a backend does not go
     // through: a peer key of the wrong length should fail the same way with a
     // backend installed as without one.
     if (remotePublicKey.length != _ScalarMult.groupElementLength) {
       throw ArgumentError('p must be 32 bytes long');
     }
-    final native = sshCryptoBackend?.x25519SharedSecret(
+    final native = _backend?.x25519SharedSecret(
       privateKey,
       remotePublicKey,
     );

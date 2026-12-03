@@ -13,7 +13,7 @@ import 'package:pointycastle/export.dart';
 /// - `S_REPLY = mlkem768_ct[1088] || x25519_pk[32]` (1120 bytes)
 /// - `K       = SHA-256(K_PQ[32] || K_CL[32])` (32 bytes, encoded as an SSH
 ///   `string` rather than an `mpint` in both exchange hash and key derivation).
-class SSHKexMlKem768X25519 implements SSHKex {
+class SSHKexMlKem768X25519 implements SSHKexHybrid {
   static const mlKemPublicKeyLength = 1184;
   static const mlKemCiphertextLength = 1088;
   static const mlKemSharedSecretLength = 32;
@@ -26,8 +26,10 @@ class SSHKexMlKem768X25519 implements SSHKex {
   final SSHCryptoBackend _backend;
   final Uint8List _mlKemDecapsulationKey;
   final SSHKexX25519 _x25519;
+  var _cleared = false;
 
   /// Concatenation `mlkem768_ek[1184] || x25519_pk[32]` sent in `C_INIT`.
+  @override
   final Uint8List publicKey;
 
   SSHKexMlKem768X25519._({
@@ -59,7 +61,7 @@ class SSHKexMlKem768X25519 implements SSHKex {
     }
     final SSHKexX25519 x25519;
     try {
-      x25519 = await SSHKexX25519.createAsync();
+      x25519 = await SSHKexX25519.createAsync(backend: backend);
     } catch (_) {
       dk.fillRange(0, dk.length, 0);
       rethrow;
@@ -76,14 +78,22 @@ class SSHKexMlKem768X25519 implements SSHKex {
   }
 
   /// Wipes ephemeral private key material after key exchange completes or fails.
+  @override
   void clear() {
+    _cleared = true;
     _mlKemDecapsulationKey.fillRange(0, _mlKemDecapsulationKey.length, 0);
-    _x25519.privateKey.fillRange(0, _x25519.privateKey.length, 0);
+    _x25519.clear();
   }
 
   /// Computes the 32-byte `K = SHA-256(K_PQ || K_CL)` from the server's
   /// 1120-byte `S_REPLY`.
+  @override
   Future<Uint8List> computeSecretAsync(Uint8List serverReply) async {
+    if (_cleared) {
+      throw StateError(
+        'mlkem768x25519-sha256 secrets have already been cleared',
+      );
+    }
     if (serverReply.length != serverReplyLength) {
       throw SSHHandshakeError(
         'mlkem768x25519-sha256 reply must be $serverReplyLength bytes, '

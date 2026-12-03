@@ -86,6 +86,29 @@ abstract class SSHCryptoBackend {
           Uint8List privateKey, Uint8List peerPublicKey) =>
       null;
 
+  /// A fresh ephemeral NIST ECDH keypair as `(privateKey, publicKey)` for
+  /// [curveId] (`nistp256`, `nistp384`, `nistp521`), or `null` to leave it to
+  /// pointycastle.
+  ///
+  /// `privateKey` is the fixed-width big-endian scalar (32/48/66 bytes) and
+  /// `publicKey` is the uncompressed SEC1 point (`0x04 || X || Y`: 65/97/133
+  /// bytes).
+  (Uint8List, Uint8List)? ecdhKeyPair(String curveId) => null;
+
+  /// The fixed-width big-endian NIST ECDH shared secret (32/48/66 bytes) for
+  /// [curveId], or `null` to leave it to pointycastle.
+  ///
+  /// Implementations MUST accept both uncompressed (`0x04 || X || Y`) and
+  /// compressed (`0x02`/`0x03 || X`) SEC1 peer points (RFC 5656 / RFC 10042)
+  /// and throw rather than answering `null` when [peerPublicKey] is invalid
+  /// (off-curve or the point at infinity).
+  Uint8List? ecdhSharedSecret(
+    String curveId,
+    Uint8List privateKey,
+    Uint8List peerPublicKey,
+  ) =>
+      null;
+
   /// An Ed25519 signature over [message], or `null`.
   ///
   /// [privateKey] is the 64-byte blob OpenSSH stores — a 32-byte seed followed
@@ -165,6 +188,56 @@ abstract class SSHCryptoBackend {
   /// Encapsulates a fresh 32-byte shared secret to a 1184-byte ML-KEM-768
   /// [encapsulationKey], returning `(ciphertext, sharedSecret)`, or `null`.
   (Uint8List, Uint8List)? mlKem768Encapsulate(Uint8List encapsulationKey) =>
+      null;
+
+  /// Whether this backend implements ML-KEM-1024 (FIPS 203).
+  ///
+  /// Checked before advertising `mlkem1024nistp384-sha384` in `KEXINIT`.
+  bool get supportsMlKem1024 => false;
+
+  /// A fresh ML-KEM-1024 keypair as `(decapsulationKey, encapsulationKey)`,
+  /// or `null`.
+  ///
+  /// The encapsulation (public) key must be 1568 bytes (FIPS 203).
+  (Uint8List, Uint8List)? mlKem1024KeyPair() => null;
+
+  /// Decapsulates a 1568-byte ML-KEM-1024 [ciphertext] using
+  /// [decapsulationKey], returning the 32-byte shared secret, or `null` when
+  /// unsupported.
+  Uint8List? mlKem1024Decapsulate(
+    Uint8List decapsulationKey,
+    Uint8List ciphertext,
+  ) =>
+      null;
+
+  /// Encapsulates a fresh 32-byte shared secret to a 1568-byte ML-KEM-1024
+  /// [encapsulationKey], returning `(ciphertext, sharedSecret)`, or `null`.
+  (Uint8List, Uint8List)? mlKem1024Encapsulate(Uint8List encapsulationKey) =>
+      null;
+
+  /// Whether this backend implements Streamlined NTRU Prime 761 (`sntrup761`).
+  ///
+  /// Checked before advertising `sntrup761x25519-sha512` and
+  /// `sntrup761x25519-sha512@openssh.com` in `KEXINIT`.
+  bool get supportsSntrup761 => false;
+
+  /// A fresh sntrup761 keypair as `(decapsulationKey, encapsulationKey)`, or
+  /// `null`.
+  ///
+  /// The encapsulation (public) key must be 1158 bytes.
+  (Uint8List, Uint8List)? sntrup761KeyPair() => null;
+
+  /// Decapsulates a 1039-byte sntrup761 [ciphertext] using [decapsulationKey],
+  /// returning the 32-byte shared secret, or `null` when unsupported.
+  Uint8List? sntrup761Decapsulate(
+    Uint8List decapsulationKey,
+    Uint8List ciphertext,
+  ) =>
+      null;
+
+  /// Encapsulates a fresh 32-byte shared secret to a 1158-byte sntrup761
+  /// [encapsulationKey], returning `(ciphertext, sharedSecret)`, or `null`.
+  (Uint8List, Uint8List)? sntrup761Encapsulate(Uint8List encapsulationKey) =>
       null;
 
   /// Whether this backend implements ML-DSA-44 (FIPS 204).

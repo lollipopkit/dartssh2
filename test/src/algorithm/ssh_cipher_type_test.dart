@@ -77,6 +77,14 @@ void main() {
     final algorithms = SSHAlgorithms();
 
     expect(SSHKexType.mlkem768x25519.name, 'mlkem768x25519-sha256');
+    expect(SSHKexType.mlkem1024nistp384.name, 'mlkem1024nistp384-sha384');
+    expect(SSHKexType.mlkem768nistp256.name, 'mlkem768nistp256-sha256');
+    expect(SSHKexType.sntrup761x25519.name, 'sntrup761x25519-sha512');
+    expect(
+      SSHKexType.sntrup761x25519Openssh.name,
+      'sntrup761x25519-sha512@openssh.com',
+    );
+    expect(SSHKexType.dh18Sha512.name, 'diffie-hellman-group18-sha512');
     expect(SSHKexType.x25519Rfc.name, 'curve25519-sha256');
     expect(algorithms.kex.toNameList().first, 'mlkem768x25519-sha256');
 
@@ -84,11 +92,16 @@ void main() {
         algorithms.kex,
         equals([
           SSHKexType.mlkem768x25519,
+          SSHKexType.mlkem1024nistp384,
+          SSHKexType.mlkem768nistp256,
+          SSHKexType.sntrup761x25519,
+          SSHKexType.sntrup761x25519Openssh,
           SSHKexType.x25519Rfc,
           SSHKexType.x25519,
           SSHKexType.nistp521,
           SSHKexType.nistp384,
           SSHKexType.nistp256,
+          SSHKexType.dh18Sha512,
           SSHKexType.dh16Sha512,
           SSHKexType.dh14Sha256,
           SSHKexType.dhGexSha256,
@@ -117,6 +130,7 @@ void main() {
         algorithms.cipher,
         equals([
           SSHCipherType.aes256ctr,
+          SSHCipherType.aes192ctr,
           SSHCipherType.aes128ctr,
           // ChaCha20-Poly1305 outranks GCM: pointycastle's GHASH is far
           // slower than its ChaCha20, and on an AEAD-only server this order
