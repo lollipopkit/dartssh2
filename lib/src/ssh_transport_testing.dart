@@ -79,7 +79,7 @@ extension SSHTransportTesting on SSHTransport {
   Uint8List? get localKexInit => _localKexInit;
   Uint8List? get kexPublicKey => switch (_kex) {
         final SSHKexECDH kex => kex.publicKey,
-        final SSHKexMlKem768X25519 kex => kex.publicKey,
+        final SSHKexHybrid kex => kex.publicKey,
         _ => null,
       };
   Future<void> handleMessageKexReply(Uint8List payload) =>

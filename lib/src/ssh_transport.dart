@@ -9,7 +9,9 @@ import 'package:dartssh2/src/hostkey/hostkey_mldsa44_ed25519.dart';
 import 'package:dartssh2/src/hostkey/hostkey_rsa.dart';
 import 'package:dartssh2/src/kex/kex_dh.dart';
 import 'package:dartssh2/src/kex/kex_mlkem768_x25519.dart';
+import 'package:dartssh2/src/kex/kex_mlkem_nist.dart';
 import 'package:dartssh2/src/kex/kex_nist.dart';
+import 'package:dartssh2/src/kex/kex_sntrup761_x25519.dart';
 import 'package:dartssh2/src/kex/kex_x25519.dart';
 import 'package:dartssh2/src/ssh_algorithm.dart';
 import 'package:dartssh2/src/ssh_kex.dart';
@@ -508,7 +510,11 @@ class SSHTransport {
 
   void _clearEphemeralKexSecrets() {
     final kex = _kex;
-    if (kex is SSHKexMlKem768X25519) {
+    if (kex is SSHKexHybrid) {
+      kex.clear();
+    } else if (kex is SSHKexNist) {
+      kex.clear();
+    } else if (kex is SSHKexX25519) {
       kex.clear();
     }
     _kex = null;
@@ -1441,10 +1447,15 @@ class SSHTransport {
   }
 
   List<SSHKexType> get _supportedKexAlgorithms {
-    final hasMlKem = _kexBackend?.supportsMlKem768 ?? false;
+    final hasMlKem768 = _kexBackend?.supportsMlKem768 ?? false;
+    final hasMlKem1024 = _kexBackend?.supportsMlKem1024 ?? false;
+    final hasSntrup761 = _kexBackend?.supportsSntrup761 ?? false;
     return [
       for (final alg in algorithms.kex)
-        if (!alg.requiresMlKem768 || hasMlKem) alg,
+        if ((!alg.requiresMlKem768 || hasMlKem768) &&
+            (!alg.requiresMlKem1024 || hasMlKem1024) &&
+            (!alg.requiresSntrup761 || hasSntrup761))
+          alg,
     ];
   }
 
@@ -1511,7 +1522,7 @@ class SSHTransport {
       message = SSH_Message_KexDH_Init(e: kex.e);
     } else if (kex is SSHKexECDH) {
       message = SSH_Message_KexECDH_Init(kex.publicKey);
-    } else if (kex is SSHKexMlKem768X25519) {
+    } else if (kex is SSHKexHybrid) {
       message = SSH_Message_KexECDH_Init(kex.publicKey);
     } else {
       throw StateError('No key exchange algorithm negotiated');
@@ -1741,25 +1752,30 @@ class SSHTransport {
 
     switch (_kexType) {
       case SSHKexType.mlkem768x25519:
-        final kex = await SSHKexMlKem768X25519.createAsync(_kexBackend);
-        if (isClosed) {
-          kex.clear();
-          return;
-        }
-        _kex = kex;
+        _kex = await SSHKexMlKem768X25519.createAsync(_kexBackend);
+        break;
+      case SSHKexType.mlkem1024nistp384:
+        _kex = await SSHKexMlKemNist.createMlKem1024NistP384Async(_kexBackend);
+        break;
+      case SSHKexType.mlkem768nistp256:
+        _kex = await SSHKexMlKemNist.createMlKem768NistP256Async(_kexBackend);
+        break;
+      case SSHKexType.sntrup761x25519:
+      case SSHKexType.sntrup761x25519Openssh:
+        _kex = await SSHKexSntrup761X25519.createAsync(_kexBackend);
         break;
       case SSHKexType.x25519:
       case SSHKexType.x25519Rfc:
-        _kex = await SSHKexX25519.createAsync();
+        _kex = await SSHKexX25519.createAsync(backend: _kexBackend);
         break;
       case SSHKexType.nistp256:
-        _kex = await SSHKexNist.p256Async();
+        _kex = await SSHKexNist.p256Async(backend: _kexBackend);
         break;
       case SSHKexType.nistp384:
-        _kex = await SSHKexNist.p384Async();
+        _kex = await SSHKexNist.p384Async(backend: _kexBackend);
         break;
       case SSHKexType.nistp521:
-        _kex = await SSHKexNist.p521Async();
+        _kex = await SSHKexNist.p521Async(backend: _kexBackend);
         break;
       case SSHKexType.dh14Sha1:
       case SSHKexType.dh14Sha256:
@@ -1767,6 +1783,9 @@ class SSHTransport {
         break;
       case SSHKexType.dh16Sha512:
         _kex = await SSHKexDH.group16Async();
+        break;
+      case SSHKexType.dh18Sha512:
+        _kex = await SSHKexDH.group18Async();
         break;
       case SSHKexType.dh1Sha1:
         _kex = await SSHKexDH.group1Async();
@@ -1777,6 +1796,11 @@ class SSHTransport {
         return;
       default:
         throw UnimplementedError('$_kexType');
+    }
+
+    if (isClosed) {
+      _clearEphemeralKexSecrets();
+      return;
     }
 
     if (isClient) {
@@ -1806,6 +1830,10 @@ class SSHTransport {
       }
     }
 
+    // Detach immediately so a duplicate KEX_REPLY before NEWKEYS cannot
+    // reuse an already-consumed (and cleared) ephemeral exchange.
+    _kex = null;
+
     late Uint8List hostkey;
     late Uint8List hostSignature;
     late Uint8List serverKexKey;
@@ -1823,7 +1851,7 @@ class SSHTransport {
       serverKexKey = encodeBigInt(message.f);
       clientKexKey = encodeBigInt(kex.e);
       sharedSecret = await kex.computeSecretAsync(message.f);
-    } else if (kex is SSHKexMlKem768X25519) {
+    } else if (kex is SSHKexHybrid) {
       try {
         final message = SSH_Message_KexECDH_Reply.decode(payload);
         printTrace?.call('<- $socket: $message');
@@ -1841,18 +1869,26 @@ class SSHTransport {
         kex.clear();
       }
     } else if (kex is SSHKexECDH) {
-      final message = SSH_Message_KexECDH_Reply.decode(payload);
-      printTrace?.call('<- $socket: $message');
-      hostkey = message.hostPublicKey;
-      hostSignature = message.signature;
-      serverKexKey = message.ecdhPublicKey;
-      clientKexKey = kex.publicKey;
-      if (kex is SSHKexX25519) {
-        sharedSecret = await kex.computeSecretAsync(message.ecdhPublicKey);
-      } else if (kex is SSHKexNist) {
-        sharedSecret = await kex.computeSecretAsync(message.ecdhPublicKey);
-      } else {
-        sharedSecret = kex.computeSecret(message.ecdhPublicKey);
+      try {
+        final message = SSH_Message_KexECDH_Reply.decode(payload);
+        printTrace?.call('<- $socket: $message');
+        hostkey = message.hostPublicKey;
+        hostSignature = message.signature;
+        serverKexKey = message.ecdhPublicKey;
+        clientKexKey = kex.publicKey;
+        if (kex is SSHKexX25519) {
+          sharedSecret = await kex.computeSecretAsync(message.ecdhPublicKey);
+        } else if (kex is SSHKexNist) {
+          sharedSecret = await kex.computeSecretAsync(message.ecdhPublicKey);
+        } else {
+          sharedSecret = kex.computeSecret(message.ecdhPublicKey);
+        }
+      } finally {
+        if (kex is SSHKexX25519) {
+          kex.clear();
+        } else if (kex is SSHKexNist) {
+          kex.clear();
+        }
       }
     } else {
       throw UnimplementedError('$kex');

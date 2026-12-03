@@ -98,15 +98,20 @@ class SSHAlgorithms {
   const SSHAlgorithms({
     // Legacy SHA-1 key exchanges remain available for callers that explicitly
     // opt into them, but are not advertised by default.
-    // Hybrid PQ/T key exchange is listed first and filtered out automatically
-    // by SSHTransport when no ML-KEM-768 backend is installed.
+    // Hybrid PQ/T key exchanges are listed first and filtered out automatically
+    // by SSHTransport when the corresponding native backend is not installed.
     this.kex = const [
       SSHKexType.mlkem768x25519,
+      SSHKexType.mlkem1024nistp384,
+      SSHKexType.mlkem768nistp256,
+      SSHKexType.sntrup761x25519,
+      SSHKexType.sntrup761x25519Openssh,
       SSHKexType.x25519Rfc,
       SSHKexType.x25519,
       SSHKexType.nistp521,
       SSHKexType.nistp384,
       SSHKexType.nistp256,
+      SSHKexType.dh18Sha512,
       SSHKexType.dh16Sha512,
       SSHKexType.dh14Sha256,
       SSHKexType.dhGexSha256,
@@ -166,6 +171,7 @@ class SSHAlgorithms {
     this.cipher = const [
       // Prioritise widely-supported CTR modes for compatibility
       SSHCipherType.aes256ctr,
+      SSHCipherType.aes192ctr,
       SSHCipherType.aes128ctr,
       // Fast AEAD first; GCM only when the peer offers nothing better
       SSHCipherType.chacha20poly1305,
