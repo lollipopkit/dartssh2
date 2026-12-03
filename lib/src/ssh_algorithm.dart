@@ -98,7 +98,10 @@ class SSHAlgorithms {
   const SSHAlgorithms({
     // Legacy SHA-1 key exchanges remain available for callers that explicitly
     // opt into them, but are not advertised by default.
+    // Hybrid PQ/T key exchange is listed first and filtered out automatically
+    // by SSHTransport when no ML-KEM-768 backend is installed.
     this.kex = const [
+      SSHKexType.mlkem768x25519,
       SSHKexType.x25519Rfc,
       SSHKexType.x25519,
       SSHKexType.nistp521,
@@ -113,7 +116,11 @@ class SSHAlgorithms {
     // did before it had a certificate — all certificates first would move a
     // host with a certificate for its RSA key only off its Ed25519 key, and
     // ask about a key it was never pinned on.
+    // Composite PQ host keys are filtered out automatically by SSHTransport
+    // when no ML-DSA-44 backend is installed.
     this.hostkey = const [
+      SSHHostkeyType.mldsa44Ed25519Cert,
+      SSHHostkeyType.mldsa44Ed25519,
       SSHHostkeyType.ed25519Cert,
       SSHHostkeyType.ed25519,
       SSHHostkeyType.ecdsa521Cert,
@@ -132,6 +139,8 @@ class SSHAlgorithms {
     // doubling failed probes on embedded daemons with low `MaxAuthTries`.
     // Legacy SHA-1 `ssh-rsa` is opt-in only.
     this.pubkey = const [
+      SSHPubkeyType.mldsa44Ed25519Cert,
+      SSHPubkeyType.mldsa44Ed25519,
       SSHPubkeyType.ed25519Cert,
       SSHPubkeyType.ed25519,
       SSHPubkeyType.skEd25519Cert,

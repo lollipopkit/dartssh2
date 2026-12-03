@@ -51,6 +51,18 @@ class SSHKexX25519 implements SSHKexECDH {
   }
 
   Future<BigInt> computeSecretAsync(Uint8List remotePublicKey) async {
+    return decodeBigIntWithSign(
+      1,
+      await computeRawSecretAsync(remotePublicKey),
+    );
+  }
+
+  /// Raw 32-byte X25519 shared secret with leading zero bytes intact, refusing
+  /// an all-zero low-order output.
+  ///
+  /// Needed by hybrid key exchanges such as `mlkem768x25519-sha256` (RFC
+  /// 10042), which hash the fixed-width 32-byte `K_CL` rather than an mpint.
+  Future<Uint8List> computeRawSecretAsync(Uint8List remotePublicKey) async {
     // Checked here and not only in `_ScalarMult`, which a backend does not go
     // through: a peer key of the wrong length should fail the same way with a
     // backend installed as without one.
@@ -61,12 +73,12 @@ class SSHKexX25519 implements SSHKexECDH {
       privateKey,
       remotePublicKey,
     );
-    if (native != null) return _secretFrom(native);
+    if (native != null) return _validateRawSecret(native);
     final secret = await sshCompute(
       _computeX25519Secret,
       (privateKey, remotePublicKey),
     );
-    return _secretFrom(secret);
+    return _validateRawSecret(secret);
   }
 
   /// The exchange hash input, refusing a secret the peer chose.
@@ -77,8 +89,17 @@ class SSHKexX25519 implements SSHKexECDH {
   /// complaint, so the check has to be here — on the path every caller takes,
   /// rather than inside whichever implementation happened to run.
   static BigInt _secretFrom(Uint8List secret) {
+    return decodeBigIntWithSign(1, _validateRawSecret(secret));
+  }
+
+  static Uint8List _validateRawSecret(Uint8List secret) {
+    if (secret.length != _ScalarMult.groupElementLength) {
+      throw SSHHandshakeError(
+        'curve25519 shared secret must be 32 bytes, got ${secret.length}',
+      );
+    }
     for (final byte in secret) {
-      if (byte != 0) return decodeBigIntWithSign(1, secret);
+      if (byte != 0) return secret;
     }
     throw SSHHandshakeError('curve25519 peer sent a low-order point');
   }

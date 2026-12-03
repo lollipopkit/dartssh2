@@ -11,6 +11,12 @@ void main() {
       expect(SSHHostkeyType.ecdsa384.name, equals('ecdsa-sha2-nistp384'));
       expect(SSHHostkeyType.ecdsa521.name, equals('ecdsa-sha2-nistp521'));
       expect(SSHHostkeyType.ed25519.name, equals('ssh-ed25519'));
+      expect(
+          SSHHostkeyType.mldsa44Ed25519.name, equals('ssh-mldsa44-ed25519'));
+      expect(
+        SSHHostkeyType.mldsa44Ed25519Cert.name,
+        equals('ssh-mldsa44-ed25519-cert'),
+      );
     });
 
     test('a certificate signs with the key it certifies', () {
@@ -22,11 +28,17 @@ void main() {
         SSHHostkeyType.ecdsa384Cert: SSHHostkeyType.ecdsa384,
         SSHHostkeyType.ecdsa521Cert: SSHHostkeyType.ecdsa521,
         SSHHostkeyType.ed25519Cert: SSHHostkeyType.ed25519,
+        SSHHostkeyType.mldsa44Ed25519Cert: SSHHostkeyType.mldsa44Ed25519,
       };
       for (final MapEntry(key: cert, value: key) in certs.entries) {
         expect(cert.isCertificate, isTrue);
         expect(cert.keyType, same(key));
-        expect(cert.name, endsWith('-cert-v01@openssh.com'));
+        expect(
+          cert.name,
+          cert == SSHHostkeyType.mldsa44Ed25519Cert
+              ? equals('ssh-mldsa44-ed25519-cert')
+              : endsWith('-cert-v01@openssh.com'),
+        );
         expect(key.isCertificate, isFalse);
         expect(key.keyType, same(key));
       }
@@ -41,6 +53,7 @@ void main() {
       // Without the certificates, the keys and their order are as before, so
       // a server with no certificate negotiates the key it always did.
       expect(offered.where((t) => !t.isCertificate), [
+        SSHHostkeyType.mldsa44Ed25519,
         SSHHostkeyType.ed25519,
         SSHHostkeyType.ecdsa521,
         SSHHostkeyType.ecdsa384,

@@ -17,7 +17,15 @@ extension SSHTransportTesting on SSHTransport {
   set clientMacType(SSHMacType? value) => _clientMacType = value;
   set serverMacType(SSHMacType? value) => _serverMacType = value;
 
-  set sharedSecret(BigInt? value) => _sharedSecret = value;
+  set sharedSecret(BigInt? value) {
+    _sharedSecret = value;
+    _sharedSecretBytes = null;
+  }
+
+  set sharedSecretBytes(Uint8List? value) {
+    _sharedSecretBytes = value;
+    _sharedSecret = null;
+  }
   set exchangeHash(Uint8List? value) => _exchangeHash = value;
   set sessionId(Uint8List? value) => _sessionId = value;
   void setServerSigAlgs(Set<String>? value) => _serverSigAlgs = value;
@@ -70,6 +78,7 @@ extension SSHTransportTesting on SSHTransport {
   Uint8List? get localKexInit => _localKexInit;
   Uint8List? get kexPublicKey => switch (_kex) {
         final SSHKexECDH kex => kex.publicKey,
+        final SSHKexMlKem768X25519 kex => kex.publicKey,
         _ => null,
       };
   Future<void> handleMessageKexReply(Uint8List payload) =>

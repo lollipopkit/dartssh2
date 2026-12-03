@@ -137,6 +137,68 @@ abstract class SSHCryptoBackend {
     int outputLength,
   ) =>
       null;
+
+  /// Whether this backend implements ML-KEM-768 (FIPS 203).
+  ///
+  /// Checked before advertising `mlkem768x25519-sha256` in `KEXINIT` so
+  /// pure-Dart callers without a native backend do not negotiate a key
+  /// exchange they cannot run.
+  bool get supportsMlKem768 => false;
+
+  /// A fresh ML-KEM-768 keypair as `(decapsulationKey, encapsulationKey)`,
+  /// or `null`.
+  ///
+  /// The encapsulation (public) key must be 1184 bytes (FIPS 203). The
+  /// decapsulation key is opaque to dartssh2 and is only passed back to
+  /// [mlKem768Decapsulate].
+  (Uint8List, Uint8List)? mlKem768KeyPair() => null;
+
+  /// Decapsulates a 1088-byte ML-KEM-768 [ciphertext] using
+  /// [decapsulationKey], returning the 32-byte shared secret, or `null` when
+  /// unsupported.
+  Uint8List? mlKem768Decapsulate(
+    Uint8List decapsulationKey,
+    Uint8List ciphertext,
+  ) =>
+      null;
+
+  /// Encapsulates a fresh 32-byte shared secret to a 1184-byte ML-KEM-768
+  /// [encapsulationKey], returning `(ciphertext, sharedSecret)`, or `null`.
+  (Uint8List, Uint8List)? mlKem768Encapsulate(Uint8List encapsulationKey) =>
+      null;
+
+  /// Whether this backend implements ML-DSA-44 (FIPS 204).
+  ///
+  /// Checked before advertising `ssh-mldsa44-ed25519` and
+  /// `ssh-mldsa44-ed25519-cert` in `KEXINIT`.
+  bool get supportsMlDsa44 => false;
+
+  /// Derives the 1312-byte ML-DSA-44 verifying key from a 32-byte [seed]
+  /// (FIPS 204 `ML-DSA.KeyGen_internal`), or `null` when unsupported.
+  Uint8List? mlDsa44PublicKeyFromSeed(Uint8List seed) => null;
+
+  /// Signs [message] with [context] under FIPS 204 ML-DSA-44 using the key
+  /// expanded from 32-byte [seed], returning the 2420-byte signature, or
+  /// `null` when unsupported.
+  Uint8List? mlDsa44Sign(
+    Uint8List seed,
+    Uint8List message,
+    Uint8List context,
+  ) =>
+      null;
+
+  /// Whether [signature] (2420 bytes) is a valid FIPS 204 ML-DSA-44 signature
+  /// over [message] with [context] under [publicKey] (1312 bytes), or `null`
+  /// when unsupported.
+  ///
+  /// Three-valued for the same reason as [ed25519Verify].
+  bool? mlDsa44Verify(
+    Uint8List publicKey,
+    Uint8List message,
+    Uint8List context,
+    Uint8List signature,
+  ) =>
+      null;
 }
 
 /// The backend in force, or `null` for pointycastle throughout.
