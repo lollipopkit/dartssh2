@@ -61,6 +61,9 @@ final class _MockPqcBackend extends SSHCryptoBackend {
     return out;
   }
 
+  static Uint8List _encapsulationKeyOf(Uint8List decapsulationKey) =>
+      _expand(1184, 0x02, [decapsulationKey]);
+
   @override
   bool get supportsMlKem768 => enableMlKem;
 
@@ -68,9 +71,8 @@ final class _MockPqcBackend extends SSHCryptoBackend {
   (Uint8List, Uint8List)? mlKem768KeyPair() {
     if (!enableMlKem) return null;
     final seed = Uint8List.fromList(List<int>.generate(32, (i) => i + 1));
-    final dk = _expand(2400, 0x01, [seed]);
-    final ek = _expand(1184, 0x02, [seed]);
-    return (dk, ek);
+    final dk = _expand(64, 0x01, [seed]);
+    return (dk, _encapsulationKeyOf(dk));
   }
 
   @override
@@ -93,9 +95,8 @@ final class _MockPqcBackend extends SSHCryptoBackend {
     if (ciphertext.length != 1088) {
       throw ArgumentError('bad ct length');
     }
-    final seed = Uint8List.fromList(List<int>.generate(32, (i) => i + 1));
-    final ek = _expand(1184, 0x02, [seed]);
-    return _expand(32, 0x04, [ek, ciphertext]);
+    return _expand(
+        32, 0x04, [_encapsulationKeyOf(decapsulationKey), ciphertext]);
   }
 
   @override
@@ -223,7 +224,7 @@ void main() {
       final backend = _MockPqcBackend(overrideX25519Secret: leadingZeroX25519);
       sshCryptoBackend = backend;
 
-      final kex = await SSHKexMlKem768X25519.createAsync();
+      final kex = await SSHKexMlKem768X25519.createAsync(sshCryptoBackend);
       expect(kex.publicKey.length, 1216);
 
       final clientEk = kex.publicKey.sublist(0, 1184);
@@ -248,7 +249,7 @@ void main() {
     test('rejects invalid S_REPLY lengths and all-zero X25519 secret',
         () async {
       sshCryptoBackend = _MockPqcBackend();
-      final kex = await SSHKexMlKem768X25519.createAsync();
+      final kex = await SSHKexMlKem768X25519.createAsync(sshCryptoBackend);
 
       await expectLater(
         kex.computeSecretAsync(Uint8List(1119)),
@@ -265,6 +266,40 @@ void main() {
         kex.computeSecretAsync(badReply),
         throwsA(isA<SSHHandshakeError>()),
       );
+    });
+
+    test('the mock decapsulates only with the matching key', () {
+      final backend = _MockPqcBackend();
+      final (dk, ek) = backend.mlKem768KeyPair()!;
+      final (ct, ss) = backend.mlKem768Encapsulate(ek)!;
+      expect(backend.mlKem768Decapsulate(dk, ct), ss);
+      expect(
+        backend.mlKem768Decapsulate(Uint8List(dk.length), ct),
+        isNot(ss),
+      );
+    });
+
+    test('decapsulates on the backend that generated the key', () async {
+      final original = _MockPqcBackend();
+      final kex = await SSHKexMlKem768X25519.createAsync(original);
+      final (ct, serverKPq) =
+          original.mlKem768Encapsulate(kex.publicKey.sublist(0, 1184))!;
+      final serverX25519 = SSHKexX25519();
+      final serverReply = Uint8List(1120)
+        ..setRange(0, 1088, ct)
+        ..setRange(1088, 1120, serverX25519.publicKey);
+
+      // A backend installed after creation must never see this key.
+      sshCryptoBackend = _MockPqcBackend(enableMlKem: false);
+      final secret = await kex.computeSecretAsync(serverReply);
+
+      final kCl = await serverX25519.computeRawSecretAsync(
+        kex.publicKey.sublist(1184),
+      );
+      final concat = Uint8List(64)
+        ..setRange(0, 32, serverKPq)
+        ..setRange(32, 64, kCl);
+      expect(secret, SHA256Digest().process(concat));
     });
 
     test('encodes sharedSecretBytes as SSH string rather than mpint', () {
@@ -372,7 +407,8 @@ void main() {
       expect(decodedEnc.privateKey, kp.privateKey);
     });
 
-    test('verify fails closed if backend missing, ML-DSA fails, or Ed25519 fails',
+    test(
+        'verify fails closed if backend missing, ML-DSA fails, or Ed25519 fails',
         () {
       sshCryptoBackend = _MockPqcBackend();
       final kp = OpenSSHMldsa44Ed25519KeyPair.generate();
@@ -402,7 +438,8 @@ void main() {
       expect(() => kp.sign(data), throwsUnsupportedError);
     });
 
-    test('host certificate ssh-mldsa44-ed25519-cert verifies with Ed25519 and ML-DSA CAs',
+    test(
+        'host certificate ssh-mldsa44-ed25519-cert verifies with Ed25519 and ML-DSA CAs',
         () {
       sshCryptoBackend = _MockPqcBackend();
       final host = OpenSSHMldsa44Ed25519KeyPair.generate();
@@ -459,7 +496,8 @@ void main() {
       );
     });
 
-    test('hostkeys-00@openssh.com parses valid ML-DSA keys and skips malformed blobs',
+    test(
+        'hostkeys-00@openssh.com parses valid ML-DSA keys and skips malformed blobs',
         () {
       sshCryptoBackend = _MockPqcBackend();
       final kp = OpenSSHMldsa44Ed25519KeyPair.generate();
@@ -520,7 +558,8 @@ void main() {
 
       await transport.handleMessageKexInit(serverKexInit);
       final clientInit = SSH_Message_KexInit.decode(transport.localKexInit!);
-      expect(clientInit.kexAlgorithms, isNot(contains('mlkem768x25519-sha256')));
+      expect(
+          clientInit.kexAlgorithms, isNot(contains('mlkem768x25519-sha256')));
       expect(
         clientInit.serverHostKeyAlgorithms,
         isNot(contains('ssh-mldsa44-ed25519')),
@@ -538,14 +577,16 @@ void main() {
         ..receivedVersion('SSH-2.0-TestServer');
       await partial.handleMessageKexInit(serverKexInit);
       final partialInit = SSH_Message_KexInit.decode(partial.localKexInit!);
-      expect(partialInit.kexAlgorithms, isNot(contains('mlkem768x25519-sha256')));
+      expect(
+          partialInit.kexAlgorithms, isNot(contains('mlkem768x25519-sha256')));
       expect(
         partialInit.serverHostKeyAlgorithms,
         containsAll(['ssh-mldsa44-ed25519-cert', 'ssh-mldsa44-ed25519']),
       );
     });
 
-    test('completes full mlkem768x25519-sha256 + ssh-mldsa44-ed25519-cert handshake and re-key',
+    test(
+        'completes full mlkem768x25519-sha256 + ssh-mldsa44-ed25519-cert handshake and re-key',
         () async {
       final backend = _MockPqcBackend();
       sshCryptoBackend = backend;
@@ -668,6 +709,7 @@ void main() {
         ).encode(),
       );
       await transport.handleMessageNewKeys();
+      expect(transport.encryptCipher, isNotNull);
       expect(transport.encryptCipher, isNot(same(firstEncrypt)));
     });
   });

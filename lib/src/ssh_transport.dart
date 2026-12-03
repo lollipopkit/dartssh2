@@ -126,6 +126,15 @@ class SSHTransport {
 
   final _doneCompleter = Completer<void>();
 
+  /// The backend this connection negotiates and runs its key exchange with,
+  /// taken once so a backend installed later only affects later connections.
+  final SSHCryptoBackend? _kexBackend = sshCryptoBackend;
+
+  /// The key exchange and host key algorithms our KEXINIT offered this round:
+  /// what selection picks from, so it cannot choose one that was not offered.
+  List<SSHKexType>? _offeredKex;
+  List<SSHHostkeyType>? _offeredHostkey;
+
   /// Contains unprocessed data from the socket.
   final _buffer = ChunkBuffer();
 
@@ -527,6 +536,7 @@ class SSHTransport {
   void closeWithError(SSHError error, [StackTrace? stackTrace]) {
     printDebug?.call('SSHTransport.closeWithError $error');
     if (isClosed) return;
+    _clearEphemeralKexSecrets();
     _socketSubscription?.cancel();
     _socketSubscription = null;
     _localAead = _remoteAead = null;
@@ -1431,7 +1441,7 @@ class SSHTransport {
   }
 
   List<SSHKexType> get _supportedKexAlgorithms {
-    final hasMlKem = sshCryptoBackend?.supportsMlKem768 ?? false;
+    final hasMlKem = _kexBackend?.supportsMlKem768 ?? false;
     return [
       for (final alg in algorithms.kex)
         if (!alg.requiresMlKem768 || hasMlKem) alg,
@@ -1439,7 +1449,7 @@ class SSHTransport {
   }
 
   List<SSHHostkeyType> get _supportedHostkeyAlgorithms {
-    final hasMlDsa = sshCryptoBackend?.supportsMlDsa44 ?? false;
+    final hasMlDsa = _kexBackend?.supportsMlDsa44 ?? false;
     return [
       for (final alg in algorithms.hostkey)
         if (!alg.requiresMlDsa44 || hasMlDsa) alg,
@@ -1459,7 +1469,9 @@ class SSHTransport {
     _kexInProgress = true;
     _sentKexInit = true;
 
-    final kexAlgorithms = _supportedKexAlgorithms.toNameList();
+    final offeredKex = _offeredKex = _supportedKexAlgorithms;
+    final offeredHostkey = _offeredHostkey = _supportedHostkeyAlgorithms;
+    final kexAlgorithms = offeredKex.toNameList();
     // RFC 8308 §2.1: advertise `ext-info-c` in the initial client KEXINIT only.
     if (isClient &&
         _sessionId == null &&
@@ -1470,7 +1482,7 @@ class SSHTransport {
     final message = SSH_Message_KexInit(
       kexAlgorithms: kexAlgorithms,
       // kexAlgorithms: ['curve25519-sha256'],
-      serverHostKeyAlgorithms: _supportedHostkeyAlgorithms.toNameList(),
+      serverHostKeyAlgorithms: offeredHostkey.toNameList(),
       encryptionClientToServer: algorithms.cipher.toNameList(),
       encryptionServerToClient: algorithms.cipher.toNameList(),
       macClientToServer: algorithms.mac.toNameList(),
@@ -1671,12 +1683,12 @@ class SSHTransport {
     _remoteKexInit = payload;
 
     _kexType = SSHKexUtils.selectAlgorithm(
-      localAlgorithms: _supportedKexAlgorithms,
+      localAlgorithms: _offeredKex!,
       remoteAlgorithms: message.kexAlgorithms,
       isServer: isServer,
     );
     _hostkeyType = SSHKexUtils.selectAlgorithm(
-      localAlgorithms: _supportedHostkeyAlgorithms,
+      localAlgorithms: _offeredHostkey!,
       remoteAlgorithms: message.serverHostKeyAlgorithms,
       isServer: isServer,
     );
@@ -1729,7 +1741,12 @@ class SSHTransport {
 
     switch (_kexType) {
       case SSHKexType.mlkem768x25519:
-        _kex = await SSHKexMlKem768X25519.createAsync();
+        final kex = await SSHKexMlKem768X25519.createAsync(_kexBackend);
+        if (isClosed) {
+          kex.clear();
+          return;
+        }
+        _kex = kex;
         break;
       case SSHKexType.x25519:
       case SSHKexType.x25519Rfc:
@@ -1814,7 +1831,12 @@ class SSHTransport {
         hostSignature = message.signature;
         serverKexKey = message.ecdhPublicKey;
         clientKexKey = kex.publicKey;
-        sharedSecretBytes = await kex.computeSecretAsync(message.ecdhPublicKey);
+        final secret = await kex.computeSecretAsync(message.ecdhPublicKey);
+        if (isClosed) {
+          secret.fillRange(0, secret.length, 0);
+          return;
+        }
+        sharedSecretBytes = secret;
       } finally {
         kex.clear();
       }

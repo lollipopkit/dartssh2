@@ -21,6 +21,9 @@ class SSHKexMlKem768X25519 implements SSHKex {
   static const clientPublicKeyLength = mlKemPublicKeyLength + x25519KeyLength;
   static const serverReplyLength = mlKemCiphertextLength + x25519KeyLength;
 
+  /// The backend that generated [_mlKemDecapsulationKey]; the only one it is
+  /// ever handed back to.
+  final SSHCryptoBackend _backend;
   final Uint8List _mlKemDecapsulationKey;
   final SSHKexX25519 _x25519;
 
@@ -28,16 +31,20 @@ class SSHKexMlKem768X25519 implements SSHKex {
   final Uint8List publicKey;
 
   SSHKexMlKem768X25519._({
+    required SSHCryptoBackend backend,
     required Uint8List mlKemDecapsulationKey,
     required SSHKexX25519 x25519,
     required this.publicKey,
-  })  : _mlKemDecapsulationKey = mlKemDecapsulationKey,
+  })  : _backend = backend,
+        _mlKemDecapsulationKey = mlKemDecapsulationKey,
         _x25519 = x25519;
 
-  static Future<SSHKexMlKem768X25519> createAsync() async {
-    final backend = sshCryptoBackend;
+  /// A fresh exchange whose ML-KEM-768 half runs on [backend] throughout.
+  static Future<SSHKexMlKem768X25519> createAsync(
+    SSHCryptoBackend? backend,
+  ) async {
     final mlKemPair = backend?.mlKem768KeyPair();
-    if (mlKemPair == null) {
+    if (backend == null || mlKemPair == null) {
       throw UnsupportedError(
         'mlkem768x25519-sha256 requires an SSHCryptoBackend with ML-KEM-768 support',
       );
@@ -61,6 +68,7 @@ class SSHKexMlKem768X25519 implements SSHKex {
       ..setRange(0, mlKemPublicKeyLength, ek)
       ..setRange(mlKemPublicKeyLength, clientPublicKeyLength, x25519.publicKey);
     return SSHKexMlKem768X25519._(
+      backend: backend,
       mlKemDecapsulationKey: dk,
       x25519: x25519,
       publicKey: combined,
@@ -93,7 +101,7 @@ class SSHKexMlKem768X25519 implements SSHKex {
       serverReplyLength,
     );
 
-    final kPq = sshCryptoBackend?.mlKem768Decapsulate(
+    final kPq = _backend.mlKem768Decapsulate(
       _mlKemDecapsulationKey,
       ciphertext,
     );

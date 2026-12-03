@@ -26,6 +26,7 @@ extension SSHTransportTesting on SSHTransport {
     _sharedSecretBytes = value;
     _sharedSecret = null;
   }
+
   set exchangeHash(Uint8List? value) => _exchangeHash = value;
   set sessionId(Uint8List? value) => _sessionId = value;
   void setServerSigAlgs(Set<String>? value) => _serverSigAlgs = value;

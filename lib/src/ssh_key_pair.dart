@@ -657,9 +657,8 @@ class OpenSSHMldsa44Ed25519KeyPair with OpenSSHKeyPair {
         '${mldsaPk.length} bytes, expected $mldsa44PublicKeyLength',
       );
     }
-    final ed25519Pk = ed25519.SigningKey(seed: ed25519Seed)
-        .verifyKey
-        .asTypedList;
+    final ed25519Pk =
+        ed25519.SigningKey(seed: ed25519Seed).verifyKey.asTypedList;
     final publicKey = Uint8List(mldsa44Ed25519PublicKeyLength)
       ..setRange(0, mldsa44PublicKeyLength, mldsaPk)
       ..setRange(

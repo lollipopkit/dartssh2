@@ -11,8 +11,7 @@ void main() {
       expect(SSHHostkeyType.ecdsa384.name, equals('ecdsa-sha2-nistp384'));
       expect(SSHHostkeyType.ecdsa521.name, equals('ecdsa-sha2-nistp521'));
       expect(SSHHostkeyType.ed25519.name, equals('ssh-ed25519'));
-      expect(
-          SSHHostkeyType.mldsa44Ed25519.name, equals('ssh-mldsa44-ed25519'));
+      expect(SSHHostkeyType.mldsa44Ed25519.name, equals('ssh-mldsa44-ed25519'));
       expect(
         SSHHostkeyType.mldsa44Ed25519Cert.name,
         equals('ssh-mldsa44-ed25519-cert'),
