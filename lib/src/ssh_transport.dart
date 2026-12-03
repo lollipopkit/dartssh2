@@ -1858,82 +1858,93 @@ class SSHTransport {
       throw UnimplementedError('$kex');
     }
 
-    final exchangeHash = SSHKexUtils.computeExchangeHash(
-      digest: _kexType!.createDigest(),
-      groupExchange: kexType.isGroupExchange ? kex as SSHKexDH : null,
-      clientVersion: _localVersion,
-      serverVersion: _remoteVersion!,
-      clientKexInit: _localKexInit,
-      serverKexInit: _remoteKexInit,
-      hostKey: hostkey,
-      clientPublicKey: clientKexKey,
-      serverPublicKey: serverKexKey,
-      sharedSecret: sharedSecret,
-      sharedSecretBytes: sharedSecretBytes,
-    );
-
-    // A certificate is the host key the exchange hash covers; the key inside
-    // it signs the exchange, and is the one the user is asked to trust — so a
-    // pin taken on the plain key holds when the server starts offering a
-    // certificate for it, and the fingerprint is the one OpenSSH prints.
     final hostkeyType = _hostkeyType!;
     var hostPublicKey = hostkey;
     var certified = false;
-    if (hostkeyType.isCertificate) {
-      final SSHHostCertificate certificate;
-      try {
-        certificate = SSHHostCertificate.decode(hostkey);
-      } on SSHHostkeyError {
-        rethrow;
-      } catch (e) {
-        throw SSHHostkeyError('Malformed host certificate: $e');
-      }
-      hostPublicKey = certificate.publicKey;
-      final keyType = SSHHostKey.getType(hostPublicKey);
-      final expected = switch (hostkeyType.keyType) {
-        SSHHostkeyType.rsaSha1 ||
-        SSHHostkeyType.rsaSha256 ||
-        SSHHostkeyType.rsaSha512 =>
-          SSHRsaPublicKey.type,
-        final plain => plain.name,
-      };
-      if (keyType != expected) {
-        throw SSHHostkeyError(
-          'Host certificate ${certificate.type} does not match $hostkeyType',
-        );
-      }
-      // The first exchange only. A re-key has the key compared below, and a
-      // certificate that expires during a session does not end it.
-      final trust = hostCertificateTrust;
-      if (!_hostkeyVerified && !disableHostkeyVerification && trust != null) {
-        certified = _certifiedBy(certificate, trust);
-      }
-    }
-
-    if (!disableHostkeyVerification) {
-      final verified = _verifyHostkey(
-        type: hostkeyType.keyType,
-        keyBytes: hostPublicKey,
-        signatureBytes: hostSignature,
-        exchangeHash: exchangeHash,
+    // The local secret is ours to wipe until the transport owns it; from then
+    // on it lives until both directions have derived their keys, and a close
+    // clears it.
+    var secretOwned = false;
+    try {
+      final exchangeHash = SSHKexUtils.computeExchangeHash(
+        digest: _kexType!.createDigest(),
+        groupExchange: kexType.isGroupExchange ? kex as SSHKexDH : null,
+        clientVersion: _localVersion,
+        serverVersion: _remoteVersion!,
+        clientKexInit: _localKexInit,
+        serverKexInit: _remoteKexInit,
+        hostKey: hostkey,
+        clientPublicKey: clientKexKey,
+        serverPublicKey: serverKexKey,
+        sharedSecret: sharedSecret,
+        sharedSecretBytes: sharedSecretBytes,
       );
 
-      if (!verified) {
-        throw SSHHostkeyError('Signature verification failed');
+      // A certificate is the host key the exchange hash covers; the key inside
+      // it signs the exchange, and is the one the user is asked to trust — so a
+      // pin taken on the plain key holds when the server starts offering a
+      // certificate for it, and the fingerprint is the one OpenSSH prints.
+      if (hostkeyType.isCertificate) {
+        final SSHHostCertificate certificate;
+        try {
+          certificate = SSHHostCertificate.decode(hostkey);
+        } on SSHHostkeyError {
+          rethrow;
+        } catch (e) {
+          throw SSHHostkeyError('Malformed host certificate: $e');
+        }
+        hostPublicKey = certificate.publicKey;
+        final keyType = SSHHostKey.getType(hostPublicKey);
+        final expected = switch (hostkeyType.keyType) {
+          SSHHostkeyType.rsaSha1 ||
+          SSHHostkeyType.rsaSha256 ||
+          SSHHostkeyType.rsaSha512 =>
+            SSHRsaPublicKey.type,
+          final plain => plain.name,
+        };
+        if (keyType != expected) {
+          throw SSHHostkeyError(
+            'Host certificate ${certificate.type} does not match $hostkeyType',
+          );
+        }
+        // The first exchange only. A re-key has the key compared below, and a
+        // certificate that expires during a session does not end it.
+        final trust = hostCertificateTrust;
+        if (!_hostkeyVerified && !disableHostkeyVerification && trust != null) {
+          certified = _certifiedBy(certificate, trust);
+        }
       }
-    } else {
-      _hostkeyVerified = true;
-    }
 
-    _exchangeHash = exchangeHash;
-    _binding ??= SSHSessionBinding(
-      hostKey: hostkey,
-      sessionId: exchangeHash,
-      signature: hostSignature,
-    );
-    _sessionId ??= exchangeHash;
-    _sharedSecret = sharedSecret;
-    _sharedSecretBytes = sharedSecretBytes;
+      if (!disableHostkeyVerification) {
+        final verified = _verifyHostkey(
+          type: hostkeyType.keyType,
+          keyBytes: hostPublicKey,
+          signatureBytes: hostSignature,
+          exchangeHash: exchangeHash,
+        );
+
+        if (!verified) {
+          throw SSHHostkeyError('Signature verification failed');
+        }
+      } else {
+        _hostkeyVerified = true;
+      }
+
+      _exchangeHash = exchangeHash;
+      _binding ??= SSHSessionBinding(
+        hostKey: hostkey,
+        sessionId: exchangeHash,
+        signature: hostSignature,
+      );
+      _sessionId ??= exchangeHash;
+      _sharedSecret = sharedSecret;
+      _sharedSecretBytes = sharedSecretBytes;
+      secretOwned = true;
+    } finally {
+      if (!secretOwned) {
+        sharedSecretBytes?.fillRange(0, sharedSecretBytes.length, 0);
+      }
+    }
 
     if (_hostkeyVerified) {
       // A re-key: the host is the one already verified, or nothing is.
@@ -1975,6 +1986,7 @@ class SSHTransport {
     }
 
     final verified = await handler(hostkeyType.keyType.name, fingerprint);
+    if (isClosed) return;
     if (!verified) {
       closeWithError(SSHHostkeyError('Hostkey verification failed by user'));
       return;

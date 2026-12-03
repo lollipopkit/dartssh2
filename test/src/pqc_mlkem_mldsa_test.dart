@@ -712,5 +712,69 @@ void main() {
       expect(transport.encryptCipher, isNotNull);
       expect(transport.encryptCipher, isNot(same(firstEncrypt)));
     });
+
+    test('derives no keys when the connection closes during host key approval',
+        () async {
+      final backend = _MockPqcBackend();
+      sshCryptoBackend = backend;
+      final host = OpenSSHMldsa44Ed25519KeyPair.generate();
+
+      late final SSHTransport transport;
+      transport = SSHTransport(
+        _NullSocket(),
+        onVerifyHostKey: (_, __) async {
+          transport.close();
+          return true;
+        },
+      )..receivedVersion('SSH-2.0-OpenSSH_10.6');
+
+      final serverKexInit = SSH_Message_KexInit(
+        kexAlgorithms: [SSHKexType.mlkem768x25519.name],
+        serverHostKeyAlgorithms: [SSHHostkeyType.mldsa44Ed25519.name],
+        encryptionClientToServer: [SSHCipherType.aes128ctr.name],
+        encryptionServerToClient: [SSHCipherType.aes128ctr.name],
+        macClientToServer: [SSHMacType.hmacSha256.name],
+        macServerToClient: [SSHMacType.hmacSha256.name],
+        compressionClientToServer: const ['none'],
+        compressionServerToClient: const ['none'],
+        firstKexPacketFollows: false,
+      ).encode();
+      await transport.handleMessageKexInit(serverKexInit);
+
+      final cInit = transport.kexPublicKey!;
+      final (ct, kPq) = backend.mlKem768Encapsulate(cInit.sublist(0, 1184))!;
+      final serverX25519 = SSHKexX25519();
+      final kCl = await serverX25519.computeRawSecretAsync(cInit.sublist(1184));
+      final sReply = Uint8List(1120)
+        ..setRange(0, 1088, ct)
+        ..setRange(1088, 1120, serverX25519.publicKey);
+      final hostBlob = host.toPublicKey().encode();
+      final exchangeHash = SSHKexUtils.computeExchangeHash(
+        digest: SHA256Digest(),
+        clientVersion: transport.localVersion,
+        serverVersion: 'SSH-2.0-OpenSSH_10.6',
+        clientKexInit: transport.localKexInit!,
+        serverKexInit: serverKexInit,
+        hostKey: hostBlob,
+        clientPublicKey: cInit,
+        serverPublicKey: sReply,
+        sharedSecretBytes: SHA256Digest().process(
+          Uint8List(64)
+            ..setRange(0, 32, kPq)
+            ..setRange(32, 64, kCl),
+        ),
+      );
+
+      await transport.handleMessageKexReply(
+        SSH_Message_KexECDH_Reply(
+          hostPublicKey: hostBlob,
+          ecdhPublicKey: sReply,
+          signature: host.sign(exchangeHash).encode(),
+        ).encode(),
+      );
+      expect(transport.isClosed, isTrue);
+      expect(transport.encryptCipher, isNull);
+      expect(transport.localMac, isNull);
+    });
   });
 }
