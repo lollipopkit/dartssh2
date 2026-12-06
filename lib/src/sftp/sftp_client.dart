@@ -211,11 +211,19 @@ class SftpClient {
   /// (version "1"), this method uses it to perform an atomic rename with
   /// POSIX semantics (replace destination if it exists). Otherwise, it falls
   /// back to the standard SFTP `SSH_FXP_RENAME` request.
-  Future<void> rename(String oldPath, String newPath) async {
+  ///
+  /// With [replace] false, only `SSH_FXP_RENAME` is sent, which the protocol
+  /// specifies to fail when [newPath] exists (OpenSSH links the file and then
+  /// unlinks the old name, so a name taken concurrently is never replaced).
+  Future<void> rename(
+    String oldPath,
+    String newPath, {
+    bool replace = true,
+  }) async {
     // Prefer OpenSSH's posix-rename extension when available.
     final hs = await handshake;
     final extVersion = hs.extensions['posix-rename@openssh.com'];
-    if (extVersion != null) {
+    if (replace && extVersion != null) {
       try {
         await _checkExtension('posix-rename@openssh.com', '1');
         final payload =
