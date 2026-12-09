@@ -165,6 +165,18 @@ class SSHClient {
   /// connection will be rejected by default at host key verification time.
   final SSHHostkeyVerifyHandler? onVerifyHostKey;
 
+  /// Takes the place of [onVerifyHostKey] when given, telling a declined key
+  /// ([SSHHostkeyRejected]) from one that differs from the recorded key
+  /// ([SSHHostkeyMismatch]).
+  final SSHHostkeyCheckHandler? onCheckHostKey;
+
+  /// Stops once the host key is verified, sending nothing more until
+  /// [authenticate] is called. For a caller dialling several addresses at once:
+  /// each is verified, and only the one it keeps is given a credential.
+  /// [authTimeout] runs from [authenticate]; until then nothing times the
+  /// connection out, so the caller closes every client it does not keep.
+  final bool deferAuthentication;
+
   /// List of key pairs to use for authentication. Set this field to enable
   /// authentication with public key.
   final List<SSHKeyPair>? identities;
@@ -260,8 +272,9 @@ class SSHClient {
 
   /// Authorities trusted to sign this host's certificate, and the names it
   /// is reached by. A certificate one of them signed that verifies in full is
-  /// trusted without [onVerifyHostKey]; any other host key is asked about,
-  /// a certificate's as its plain key.
+  /// trusted without asking; any other host key is asked about
+  /// ([onCheckHostKey], else [onVerifyHostKey]), a certificate's as its plain
+  /// key.
   final SSHHostCertificateTrust? hostCertificateTrust;
 
   /// Identification string advertised during the SSH version exchange (the part
@@ -283,6 +296,8 @@ class SSHClient {
     this.printTrace,
     this.algorithms = const SSHAlgorithms(),
     this.onVerifyHostKey,
+    this.onCheckHostKey,
+    this.deferAuthentication = false,
     this.identities,
     this.signers,
     this.identityAgent,
@@ -315,7 +330,7 @@ class SSHClient {
       printDebug: printDebug,
       printTrace: printTrace,
       algorithms: algorithms,
-      onVerifyHostKey: onVerifyHostKey,
+      onCheckHostKey: _hostKeyCheck(),
       onReady: _handleTransportReady,
       onPacket: _handlePacket,
       disableHostkeyVerification: disableHostkeyVerification,
@@ -333,6 +348,8 @@ class SSHClient {
     _authenticated.future.catchError(
       (error, stackTrace) => _transport.closeWithError(error, stackTrace),
     );
+    // Observed here: a caller that never asks is not handed an uncaught error.
+    _hostVerified.future.ignore();
 
     _identitiesSnapshot = List<SSHKeyPair>.unmodifiable(
       identities ?? const <SSHKeyPair>[],
@@ -345,10 +362,36 @@ class SSHClient {
       _hostbasedKeyPairsLeft.addAll(hostbasedIdentities!);
     }
 
+    _startHandshakeTimer();
+  }
+
+  void _startHandshakeTimer() {
     final handshakeTimeout = this.handshakeTimeout;
-    if (handshakeTimeout != null) {
-      _handshakeTimeoutTimer = Timer(handshakeTimeout, _handleHandshakeTimeout);
-    }
+    if (handshakeTimeout == null || _transportReady || isClosed) return;
+    _handshakeTimeoutTimer?.cancel();
+    _handshakeTimeoutTimer = Timer(handshakeTimeout, _handleHandshakeTimeout);
+  }
+
+  /// [onCheckHostKey], else [onVerifyHostKey] as a verdict, with
+  /// [handshakeTimeout] paused while it is awaited: the user may be asked, and
+  /// the time they take is not the network's. Null with neither: the
+  /// transport then rejects.
+  SSHHostkeyCheckHandler? _hostKeyCheck() {
+    final check = onCheckHostKey;
+    final verify = onVerifyHostKey;
+    if (check == null && verify == null) return null;
+    return (type, fingerprint) async {
+      _handshakeTimeoutTimer?.cancel();
+      _handshakeTimeoutTimer = null;
+      try {
+        if (check != null) return await check(type, fingerprint);
+        return await verify!(type, fingerprint)
+            ? SSHHostkeyVerdict.accept
+            : SSHHostkeyVerdict.reject;
+      } finally {
+        _startHandshakeTimer();
+      }
+    };
   }
 
   static String _validateIdent(String ident) {
@@ -395,6 +438,14 @@ class SSHClient {
   /// completes with an error if the client could not authenticate.
   final _authenticated = Completer<void>();
 
+  final _hostVerified = Completer<void>();
+
+  /// [authenticate] was called.
+  bool _authenticationAsked = false;
+
+  /// The `ssh-userauth` service was requested: once per connection.
+  bool _authPhaseStarted = false;
+
   final _globalRequestReplyQueue = AsyncQueue<SSHMessage>();
 
   final _channelIdAllocator = SSHChannelIdAllocator();
@@ -440,6 +491,12 @@ class SSHClient {
   /// A [Future] that completes when the client has authenticated, or
   /// completes with an error if the client could not authenticate.
   Future<void> get authenticated => _authenticated.future;
+
+  /// Completes once the key exchange is over and the host key verified, with
+  /// what closed the connection otherwise ([SSHHostkeyMismatch],
+  /// [SSHHostkeyRejected], [SSHHandshakeError], [SSHSocketError], …). With
+  /// [disableHostkeyVerification] it completes with no check made.
+  Future<void> get hostVerified => _hostVerified.future;
 
   /// Identification string sent by the other side. For example,
   /// "SSH-2.0-OpenSSH_7.4p1". May be null if the handshake has not yet
@@ -863,7 +920,24 @@ class SSHClient {
     _transportReady = true;
     _handshakeTimeoutTimer?.cancel();
     _handshakeTimeoutTimer = null;
+    if (!_hostVerified.isCompleted) _hostVerified.complete();
+    if (!deferAuthentication || _authenticationAsked) _beginAuthPhase();
+  }
 
+  /// Starts authentication on a client made with [deferAuthentication], now
+  /// or once the host key is verified. Calling it again does nothing.
+  void authenticate() {
+    if (!deferAuthentication) {
+      throw StateError('authenticate() needs deferAuthentication: true');
+    }
+    if (_authenticationAsked) return;
+    _authenticationAsked = true;
+    if (_transportReady && !_transport.isClosed) _beginAuthPhase();
+  }
+
+  void _beginAuthPhase() {
+    if (_authPhaseStarted) return;
+    _authPhaseStarted = true;
     final authTimeout = this.authTimeout;
     if (authTimeout != null) {
       _authTimeoutTimer = Timer(authTimeout, _handleAuthTimeout);
@@ -873,6 +947,11 @@ class SSHClient {
 
   void _handleTransportClosed(SSHError? error) {
     printDebug?.call('SSHClient._onTransportClosed');
+    if (!_hostVerified.isCompleted) {
+      _hostVerified.completeError(
+        error ?? SSHHandshakeError('Connection closed before key exchange'),
+      );
+    }
     _handshakeTimeoutTimer?.cancel();
     _handshakeTimeoutTimer = null;
     _authTimeoutTimer?.cancel();

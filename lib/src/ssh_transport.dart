@@ -49,6 +49,26 @@ typedef SSHHostkeyVerifyHandler = FutureOr<bool> Function(
   Uint8List fingerprint,
 );
 
+/// What a host key check decided.
+enum SSHHostkeyVerdict {
+  /// Trusted: the key exchange completes.
+  accept,
+
+  /// Declined: the connection closes with [SSHHostkeyRejected].
+  reject,
+
+  /// Differs from the key recorded for this host: the connection closes with
+  /// [SSHHostkeyMismatch].
+  mismatch,
+}
+
+/// [SSHHostkeyVerifyHandler] that tells a declined key from one that differs
+/// from the recorded key.
+typedef SSHHostkeyCheckHandler = FutureOr<SSHHostkeyVerdict> Function(
+  String type,
+  Uint8List fingerprint,
+);
+
 typedef SSHTransportReadyHandler = void Function();
 
 typedef SSHPacketHandler = void Function(Uint8List payload);
@@ -82,6 +102,11 @@ class SSHTransport {
   /// trusting the host key.
   final SSHHostkeyVerifyHandler? onVerifyHostKey;
 
+  /// Takes the place of [onVerifyHostKey] when given, telling a declined key
+  /// ([SSHHostkeyRejected]) from one that differs from the recorded key
+  /// ([SSHHostkeyMismatch]).
+  final SSHHostkeyCheckHandler? onCheckHostKey;
+
   /// Function called when the transport is ready to send data.
   final SSHTransportReadyHandler? onReady;
 
@@ -90,8 +115,9 @@ class SSHTransport {
 
   /// Authorities trusted to sign this host's certificate, and the names it
   /// is reached by. A certificate one of them signed that verifies in full is
-  /// trusted without [onVerifyHostKey]; any other host key is asked about,
-  /// a certificate's as its plain key.
+  /// trusted without asking; any other host key is asked about
+  /// ([onCheckHostKey], else [onVerifyHostKey]), a certificate's as its plain
+  /// key.
   final SSHHostCertificateTrust? hostCertificateTrust;
 
   final bool disableHostkeyVerification;
@@ -116,6 +142,7 @@ class SSHTransport {
     this.printTrace,
     this.algorithms = const SSHAlgorithms(),
     this.onVerifyHostKey,
+    this.onCheckHostKey,
     this.onReady,
     this.onPacket,
     Duration reKeyInterval = const Duration(hours: 1),
@@ -1987,7 +2014,10 @@ class SSHTransport {
       final verifiedKey = _verifiedHostPublicKey;
       if (!disableHostkeyVerification &&
           (verifiedKey == null || !_bytesEqual(verifiedKey, hostPublicKey))) {
-        throw SSHHostkeyError('Host key changed during re-key');
+        throw SSHHostkeyMismatch(
+          hostkeyType.keyType.name,
+          _hostkeyFingerprint(hostPublicKey),
+        );
       }
       _sendNewKeys();
       _applyLocalKeys();
@@ -2013,19 +2043,18 @@ class SSHTransport {
 
     final fingerprint = _hostkeyFingerprint(hostPublicKey);
 
-    final handler = onVerifyHostKey;
-    if (handler == null) {
-      printDebug?.call(
-          'Host key verification handler not provided: rejecting by default');
-      closeWithError(SSHHostkeyError('Hostkey verification failed by user'));
-      return;
-    }
-
-    final verified = await handler(hostkeyType.keyType.name, fingerprint);
+    final keyType = hostkeyType.keyType.name;
+    final verdict = await _checkHostKey(keyType, fingerprint);
     if (isClosed) return;
-    if (!verified) {
-      closeWithError(SSHHostkeyError('Hostkey verification failed by user'));
-      return;
+    switch (verdict) {
+      case SSHHostkeyVerdict.accept:
+        break;
+      case SSHHostkeyVerdict.reject:
+        closeWithError(SSHHostkeyRejected('Hostkey verification failed by user'));
+        return;
+      case SSHHostkeyVerdict.mismatch:
+        closeWithError(SSHHostkeyMismatch(keyType, fingerprint));
+        return;
     }
 
     _hostkeyVerified = true;
@@ -2036,6 +2065,25 @@ class SSHTransport {
       _readyDispatched = true;
       onReady?.call();
     }
+  }
+
+  /// [onCheckHostKey]'s verdict, else [onVerifyHostKey]'s answer; with
+  /// neither, the key is declined rather than trusted implicitly.
+  Future<SSHHostkeyVerdict> _checkHostKey(
+    String type,
+    Uint8List fingerprint,
+  ) async {
+    final check = onCheckHostKey;
+    if (check != null) return check(type, fingerprint);
+    final verify = onVerifyHostKey;
+    if (verify == null) {
+      printDebug?.call(
+          'Host key verification handler not provided: rejecting by default');
+      return SSHHostkeyVerdict.reject;
+    }
+    return await verify(type, fingerprint)
+        ? SSHHostkeyVerdict.accept
+        : SSHHostkeyVerdict.reject;
   }
 
   /// Whether one of [trust]'s authorities vouches for this host with
