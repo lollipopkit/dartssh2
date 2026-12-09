@@ -41,7 +41,7 @@ void main() {
       final error = await closedWith(transport);
       expect(error, isA<SSHHostkeyMismatch>());
       final mismatch = error as SSHHostkeyMismatch;
-      expect(mismatch.type, 'ssh-ed25519');
+      expect(mismatch.type, SSHHostkeyType.ed25519);
       expect(utf8.decode(mismatch.fingerprint), startsWith('SHA256:'));
       expect(error, isA<SSHHostkeyError>(), reason: 'existing catches hold');
     });

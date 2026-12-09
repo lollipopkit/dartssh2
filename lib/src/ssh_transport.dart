@@ -63,9 +63,9 @@ enum SSHHostkeyVerdict {
 }
 
 /// [SSHHostkeyVerifyHandler] that tells a declined key from one that differs
-/// from the recorded key.
+/// from the recorded key. [type] is a certificate's as the key inside.
 typedef SSHHostkeyCheckHandler = FutureOr<SSHHostkeyVerdict> Function(
-  String type,
+  SSHHostkeyType type,
   Uint8List fingerprint,
 );
 
@@ -2015,7 +2015,7 @@ class SSHTransport {
       if (!disableHostkeyVerification &&
           (verifiedKey == null || !_bytesEqual(verifiedKey, hostPublicKey))) {
         throw SSHHostkeyMismatch(
-          hostkeyType.keyType.name,
+          hostkeyType.keyType,
           _hostkeyFingerprint(hostPublicKey),
         );
       }
@@ -2043,14 +2043,15 @@ class SSHTransport {
 
     final fingerprint = _hostkeyFingerprint(hostPublicKey);
 
-    final keyType = hostkeyType.keyType.name;
+    final keyType = hostkeyType.keyType;
     final verdict = await _checkHostKey(keyType, fingerprint);
     if (isClosed) return;
     switch (verdict) {
       case SSHHostkeyVerdict.accept:
         break;
       case SSHHostkeyVerdict.reject:
-        closeWithError(SSHHostkeyRejected('Hostkey verification failed by user'));
+        closeWithError(
+            SSHHostkeyRejected('Hostkey verification failed by user'));
         return;
       case SSHHostkeyVerdict.mismatch:
         closeWithError(SSHHostkeyMismatch(keyType, fingerprint));
@@ -2070,7 +2071,7 @@ class SSHTransport {
   /// [onCheckHostKey]'s verdict, else [onVerifyHostKey]'s answer; with
   /// neither, the key is declined rather than trusted implicitly.
   Future<SSHHostkeyVerdict> _checkHostKey(
-    String type,
+    SSHHostkeyType type,
     Uint8List fingerprint,
   ) async {
     final check = onCheckHostKey;
@@ -2081,7 +2082,7 @@ class SSHTransport {
           'Host key verification handler not provided: rejecting by default');
       return SSHHostkeyVerdict.reject;
     }
-    return await verify(type, fingerprint)
+    return await verify(type.name, fingerprint)
         ? SSHHostkeyVerdict.accept
         : SSHHostkeyVerdict.reject;
   }

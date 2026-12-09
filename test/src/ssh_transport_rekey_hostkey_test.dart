@@ -40,7 +40,7 @@ void main() {
       throwsA(isA<SSHHostkeyMismatch>().having(
         (e) => e.type,
         'type',
-        'ssh-ed25519',
+        SSHHostkeyType.ed25519,
       )),
     );
     expect(asked, 1);

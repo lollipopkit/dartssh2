@@ -385,7 +385,7 @@ class SSHClient {
       _handshakeTimeoutTimer = null;
       try {
         if (check != null) return await check(type, fingerprint);
-        return await verify!(type, fingerprint)
+        return await verify!(type.name, fingerprint)
             ? SSHHostkeyVerdict.accept
             : SSHHostkeyVerdict.reject;
       } finally {
