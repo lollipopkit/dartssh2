@@ -143,9 +143,12 @@ class SSHHostkeyError with SSHMessageError implements SSHError {
 }
 
 /// The host presented a key other than the one recorded for it
-/// ([SSHHostkeyVerdict.mismatch]). Raised before anything past key exchange
-/// is sent, so a caller may try another address without having leaked a
-/// credential.
+/// ([SSHHostkeyVerdict.mismatch]), or another key on a re-key.
+///
+/// From the first key exchange, it is raised before anything past that
+/// exchange is sent, so a caller may try another address without having
+/// leaked a credential. From a re-key the session was already in use: nothing
+/// is to be inferred about what was sent.
 class SSHHostkeyMismatch extends SSHHostkeyError {
   /// The presented key's type (a certificate's as the key inside) and
   /// fingerprint, as given to the check.

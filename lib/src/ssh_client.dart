@@ -446,6 +446,9 @@ class SSHClient {
   /// The `ssh-userauth` service was requested: once per connection.
   bool _authPhaseStarted = false;
 
+  /// The server accepted that request.
+  bool _serviceAccepted = false;
+
   final _globalRequestReplyQueue = AsyncQueue<SSHMessage>();
 
   final _channelIdAllocator = SSHChannelIdAllocator();
@@ -1106,7 +1109,15 @@ class SSHClient {
 
     switch (message.serviceName) {
       case 'ssh-userauth':
-        // Service has been accepted, start authentication.
+        // Only the answer to this client's one request: an unasked accept
+        // would start authentication on a client told to wait
+        // ([deferAuthentication]), or start it over.
+        if (!_authPhaseStarted || _serviceAccepted) {
+          _transport.closeWithError(
+              SSHStateError('Server accepted a service never requested'));
+          return;
+        }
+        _serviceAccepted = true;
         return _startAuthentication();
       default:
         printDebug?.call('Unknown serviceName: ${message.serviceName}');

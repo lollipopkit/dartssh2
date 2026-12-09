@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:dartssh2/src/message/base.dart';
 import 'package:dartssh2/src/ssh_client.dart';
 import 'package:dartssh2/src/ssh_transport.dart';
 import 'package:pinenacl/ed25519.dart';
@@ -185,6 +186,32 @@ void main() {
       addTearDown(c.close);
       await server.exchange(c.transport, signer: host);
       await expectLater(c.hostVerified, completes);
+    });
+
+    test('an unasked service accept does not start authentication', () async {
+      final log = <String>[];
+      var passwordAsked = false;
+      final c = SSHClient(
+        TestKexServer.nullSocket(),
+        username: 'demo',
+        deferAuthentication: true,
+        onCheckHostKey: (_, __) => SSHHostkeyVerdict.accept,
+        onPasswordRequest: () {
+          passwordAsked = true;
+          return 'secret';
+        },
+        printDebug: (m) => log.add(m ?? ''),
+      )..transport.receivedVersion(TestKexServer.version);
+      addTearDown(c.close);
+      final verified = c.hostVerified;
+      final closed = c.done.then<Object?>((_) => null, onError: (e) => e);
+      await server.exchange(c.transport, signer: host);
+      await verified;
+
+      c.handlePacket(SSH_Message_Service_Accept('ssh-userauth').encode());
+      expect(await closed, isA<SSHStateError>());
+      expect(authRequests(log), 0);
+      expect(passwordAsked, isFalse);
     });
 
     test('without it, authenticate() is a mistake', () {
