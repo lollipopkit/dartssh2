@@ -37,10 +37,10 @@ void main() {
 
     await expectLater(
       server.exchange(transport, signer: SigningKey.generate()),
-      throwsA(isA<SSHHostkeyError>().having(
-        (e) => e.message,
-        'message',
-        contains('changed during re-key'),
+      throwsA(isA<SSHHostkeyMismatch>().having(
+        (e) => e.type,
+        'type',
+        SSHHostkeyType.ed25519,
       )),
     );
     expect(asked, 1);

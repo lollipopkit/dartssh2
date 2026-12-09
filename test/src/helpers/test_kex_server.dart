@@ -32,13 +32,19 @@ class TestKexServer {
   /// A client transport to run exchanges against.
   static SSHTransport client({
     SSHHostkeyVerifyHandler? onVerifyHostKey,
+    SSHHostkeyCheckHandler? onCheckHostKey,
     SSHHostCertificateTrust? hostCertificateTrust,
   }) =>
       SSHTransport(
         _NullSocket(),
         onVerifyHostKey: onVerifyHostKey,
+        onCheckHostKey: onCheckHostKey,
         hostCertificateTrust: hostCertificateTrust,
       )..receivedVersion(version);
+
+  /// A null socket, for an [SSHClient] whose transport a test drives with
+  /// [exchange].
+  static SSHSocket nullSocket() => _NullSocket();
 
   /// One exchange through to NEWKEYS: [hostKey] presented — the plain key of
   /// [signer] unless given, e.g. a certificate for it — and signed by
@@ -70,6 +76,8 @@ class TestKexServer {
         signature: _sign(signer, hash),
       ).encode(),
     );
+    // Refused: the client sends nothing further, nor does this.
+    if (transport.isClosed) return;
     await transport.handleMessageNewKeys();
   }
 }

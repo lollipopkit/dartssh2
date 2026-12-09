@@ -1,3 +1,7 @@
+import 'dart:typed_data';
+
+import 'package:dartssh2/src/algorithm/ssh_hostkey_type.dart';
+
 /// Interface for all the exceptions thrown by the library.
 abstract class SSHError {}
 
@@ -136,6 +140,29 @@ class SSHHostkeyError with SSHMessageError implements SSHError {
   final String message;
 
   SSHHostkeyError(this.message);
+}
+
+/// The host presented a key other than the one recorded for it
+/// ([SSHHostkeyVerdict.mismatch]), or another key on a re-key.
+///
+/// From the first key exchange, it is raised before anything past that
+/// exchange is sent, so a caller may try another address without having
+/// leaked a credential. From a re-key the session was already in use: nothing
+/// is to be inferred about what was sent.
+class SSHHostkeyMismatch extends SSHHostkeyError {
+  /// The presented key's type (a certificate's as the key inside) and
+  /// fingerprint, as given to the check.
+  final SSHHostkeyType type;
+  final Uint8List fingerprint;
+
+  SSHHostkeyMismatch(this.type, this.fingerprint)
+      : super('Host key does not match the recorded one');
+}
+
+/// The host key was declined ([SSHHostkeyVerdict.reject]), or nothing was
+/// given to accept it.
+class SSHHostkeyRejected extends SSHHostkeyError {
+  SSHHostkeyRejected(super.message);
 }
 
 /// Errors related to the underlying socket.
