@@ -93,6 +93,50 @@ void main() {
       expect(uncaught, isEmpty);
     });
 
+    test('a channel closed before version fails handshake and requests', () async {
+      final harness = _SftpHarness();
+      await harness.nextOutgoingPacket();
+
+      // OpenSSH with force_pwchange = 1 accepts the sftp subsystem request,
+      // writes the expiry notice to stderr, and closes the channel without
+      // ever sending SSH_FXP_VERSION.
+      harness.closeRemote();
+
+      await expectLater(
+        harness.client.handshake,
+        throwsA(
+          isA<SftpError>().having(
+            (e) => e.message,
+            'message',
+            'Stream closed',
+          ),
+        ),
+      );
+      await expectLater(
+        harness.client.listdir('/'),
+        throwsA(isA<SftpError>()),
+      );
+
+      harness.dispose();
+    });
+
+    test('a channel closed before handshake does not leak an unhandled error', () async {
+      final uncaught = <Object>[];
+      await runZonedGuarded(() async {
+        final harness = _SftpHarness();
+        await harness.nextOutgoingPacket();
+        harness.closeRemote();
+        await Future<void>.delayed(Duration.zero);
+        await expectLater(
+          harness.client.handshake,
+          throwsA(isA<SftpError>()),
+        );
+        harness.dispose();
+      }, (error, _) => uncaught.add(error));
+
+      expect(uncaught, isEmpty);
+    });
+
     test('stat uses lstat when followLink is false', () async {
       final harness = _SftpHarness();
       await harness.nextOutgoingPacket();
