@@ -1060,6 +1060,225 @@ void main() {
       expect(agentFallback.signedAlgorithms, ['ssh-rsa']);
       agentFallback.close();
     });
+
+    test(
+        'tries unlisted modern ssh-ed25519 as deferred fallback when '
+        'server-sig-algs omits it (RFC 8308 §3.1)', () async {
+      // Identity only: succeeds even though server-sig-algs omits ssh-ed25519.
+      final edOnly = _AuthHarness(
+        identities: [ed25519],
+        algorithms: _legacyAlgorithms,
+        serverSigAlgs: const {'rsa-sha2-256', 'rsa-sha2-512'},
+        acceptedPublicKeyAlgorithms: const {'ssh-ed25519', 'rsa-sha2-256'},
+        authorizedPublicKeys: [ed25519.toPublicKey().encode()],
+      );
+      await edOnly.run();
+      expect(edOnly.probedAlgorithms, ['ssh-ed25519']);
+      expect(edOnly.signedAlgorithms, ['ssh-ed25519']);
+      edOnly.close();
+
+      // Mixed RSA + Ed25519: advertised RSA modern is tried first, unlisted
+      // Ed25519 runs before SHA-1 fallback, and unlisted rsa-sha2-512 is NOT
+      // redundantly probed for an RSA key that already matched rsa-sha2-256.
+      final mixed = _AuthHarness(
+        identities: [ed25519, rsaPem],
+        algorithms: const SSHAlgorithms(
+          pubkey: [
+            SSHPubkeyType.ed25519,
+            SSHPubkeyType.rsaSha256,
+            SSHPubkeyType.rsaSha512,
+            SSHPubkeyType.rsaSha1,
+          ],
+        ),
+        serverSigAlgs: const {'rsa-sha2-256', 'ssh-rsa'},
+        acceptedPublicKeyAlgorithms: const {'ssh-ed25519', 'rsa-sha2-256'},
+        authorizedPublicKeys: [ed25519.toPublicKey().encode()],
+      );
+      await mixed.run();
+      expect(mixed.probedAlgorithms, ['rsa-sha2-256', 'ssh-ed25519']);
+      expect(mixed.signedAlgorithms, ['ssh-ed25519']);
+      mixed.close();
+
+      // Consistent ordering across identities, agent, and custom signers when
+      // server-sig-algs advertises only ssh-rsa and omits ssh-ed25519:
+      // unlisted modern ssh-ed25519 runs before SHA-1 ssh-rsa in all 3 paths.
+      final sha1OnlyMixedIds = _AuthHarness(
+        identities: [rsaPem, ed25519],
+        algorithms: _legacyAlgorithms,
+        serverSigAlgs: const {'ssh-rsa'},
+        acceptedPublicKeyAlgorithms: const {'ssh-ed25519', 'ssh-rsa'},
+        authorizedPublicKeys: [
+          rsaPem.toPublicKey().encode(),
+          ed25519.toPublicKey().encode(),
+        ],
+      );
+      await sha1OnlyMixedIds.run();
+      expect(sha1OnlyMixedIds.probedAlgorithms, ['ssh-ed25519']);
+      expect(sha1OnlyMixedIds.signedAlgorithms, ['ssh-ed25519']);
+      sha1OnlyMixedIds.close();
+
+      final mixedAgent = _agentClient(SSHKeyPairAgent([rsaPem, ed25519]));
+      addTearDown(mixedAgent.close);
+      final sha1OnlyMixedAgent = _AuthHarness(
+        identityAgent: mixedAgent,
+        algorithms: _legacyAlgorithms,
+        serverSigAlgs: const {'ssh-rsa'},
+        acceptedPublicKeyAlgorithms: const {'ssh-ed25519', 'ssh-rsa'},
+        authorizedPublicKeys: [
+          rsaPem.toPublicKey().encode(),
+          ed25519.toPublicKey().encode(),
+        ],
+      );
+      await sha1OnlyMixedAgent.run();
+      expect(sha1OnlyMixedAgent.probedAlgorithms, ['ssh-ed25519']);
+      expect(sha1OnlyMixedAgent.signedAlgorithms, ['ssh-ed25519']);
+      sha1OnlyMixedAgent.close();
+
+      final sha1OnlyMixedCustom = _AuthHarness(
+        signers: [rsaPem.signerFor('ssh-rsa')!, ed25519.signer],
+        algorithms: _legacyAlgorithms,
+        serverSigAlgs: const {'ssh-rsa'},
+        acceptedPublicKeyAlgorithms: const {'ssh-ed25519', 'ssh-rsa'},
+        authorizedPublicKeys: [
+          rsaPem.toPublicKey().encode(),
+          ed25519.toPublicKey().encode(),
+        ],
+      );
+      await sha1OnlyMixedCustom.run();
+      expect(sha1OnlyMixedCustom.probedAlgorithms, ['ssh-ed25519']);
+      expect(sha1OnlyMixedCustom.signedAlgorithms, ['ssh-ed25519']);
+      sha1OnlyMixedCustom.close();
+
+      // Single RSA key with only ssh-rsa advertised skips unlisted rsa-sha2-256
+      // across signers and agent as well as identities.
+      final customRsaSha1Only = _AuthHarness(
+        signers: [rsaPem.signerFor('rsa-sha2-256')!, rsaPem.signerFor('ssh-rsa')!],
+        algorithms: _legacyAlgorithms,
+        serverSigAlgs: const {'ssh-rsa'},
+        acceptedPublicKeyAlgorithms: const {'ssh-rsa'},
+        authorizedPublicKeys: [rsaPem.toPublicKey().encode()],
+      );
+      await customRsaSha1Only.run();
+      expect(customRsaSha1Only.probedAlgorithms, ['ssh-rsa']);
+      expect(customRsaSha1Only.signedAlgorithms, ['ssh-rsa']);
+      customRsaSha1Only.close();
+
+      // Unlisted RSA key queues only its first modern algorithm (not both
+      // rsa-sha2-256 and rsa-sha2-512) to limit MaxAuthTries consumption.
+      final unlistedRsa = _AuthHarness(
+        identities: [rsaPem],
+        algorithms: const SSHAlgorithms(
+          pubkey: [
+            SSHPubkeyType.ed25519,
+            SSHPubkeyType.rsaSha256,
+            SSHPubkeyType.rsaSha512,
+            SSHPubkeyType.rsaSha1,
+          ],
+        ),
+        serverSigAlgs: const {'ssh-ed25519'},
+        acceptedPublicKeyAlgorithms: const {'ssh-ed25519'},
+        authorizedPublicKeys: const [],
+      );
+      await expectLater(unlistedRsa.run(), throwsA(isA<SSHAuthFailError>()));
+      expect(unlistedRsa.probedAlgorithms, ['rsa-sha2-256']);
+      unlistedRsa.close();
+
+      // Custom signer and agent Ed25519 keys also fall back.
+      final customEd = _AuthHarness(
+        signers: [ed25519.signer],
+        algorithms: _legacyAlgorithms,
+        serverSigAlgs: const {'rsa-sha2-256'},
+        acceptedPublicKeyAlgorithms: const {'ssh-ed25519'},
+        authorizedPublicKeys: [ed25519.toPublicKey().encode()],
+      );
+      await customEd.run();
+      expect(customEd.probedAlgorithms, ['ssh-ed25519']);
+      expect(customEd.signedAlgorithms, ['ssh-ed25519']);
+      customEd.close();
+
+      final agent = _agentClient(SSHKeyPairAgent([ed25519]));
+      addTearDown(agent.close);
+      final agentEd = _AuthHarness(
+        identityAgent: agent,
+        algorithms: _legacyAlgorithms,
+        serverSigAlgs: const {'rsa-sha2-256'},
+        acceptedPublicKeyAlgorithms: const {'ssh-ed25519'},
+        authorizedPublicKeys: [ed25519.toPublicKey().encode()],
+      );
+      await agentEd.run();
+      expect(agentEd.probedAlgorithms, ['ssh-ed25519']);
+      expect(agentEd.signedAlgorithms, ['ssh-ed25519']);
+      agentEd.close();
+
+      // Unlisted SHA-1 ssh-rsa must remain skipped.
+      final unlistedSha1 = _AuthHarness(
+        signers: [rsaPem.signerFor('ssh-rsa')!],
+        algorithms: _legacyAlgorithms,
+        serverSigAlgs: const {'ssh-ed25519'},
+        acceptedPublicKeyAlgorithms: const {'ssh-rsa'},
+        authorizedPublicKeys: [rsaPem.toPublicKey().encode()],
+      );
+      await expectLater(
+        unlistedSha1.run(),
+        throwsA(
+          isA<SSHAuthFailError>().having(
+            (e) => e.message,
+            'message',
+            equals('All authentication methods failed. Tried: none'),
+          ),
+        ),
+      );
+      expect(unlistedSha1.probedAlgorithms, isEmpty);
+      unlistedSha1.close();
+    });
+
+    test('SSHAuthFailError reports only auth methods actually attempted',
+        () async {
+      final noneOnly = _AuthHarness(
+        identities: const [],
+        acceptedPublicKeyAlgorithms: const {'ssh-ed25519'},
+        authorizedPublicKeys: const [],
+      );
+      await expectLater(
+        noneOnly.run(),
+        throwsA(
+          isA<SSHAuthFailError>().having(
+            (e) => e.message,
+            'message',
+            allOf(
+              contains('Tried: none'),
+              isNot(contains('publickey')),
+              isNot(contains('password')),
+              isNot(contains('keyboard-interactive')),
+              isNot(contains('hostbased')),
+            ),
+          ),
+        ),
+      );
+      noneOnly.close();
+
+      final pubkeyRejected = _AuthHarness(
+        identities: [ed25519],
+        acceptedPublicKeyAlgorithms: const {'ssh-ed25519'},
+        authorizedPublicKeys: const [],
+      );
+      await expectLater(
+        pubkeyRejected.run(),
+        throwsA(
+          isA<SSHAuthFailError>().having(
+            (e) => e.message,
+            'message',
+            allOf(
+              contains('Tried: none, publickey'),
+              isNot(contains('password')),
+              isNot(contains('keyboard-interactive')),
+              isNot(contains('hostbased')),
+            ),
+          ),
+        ),
+      );
+      pubkeyRejected.close();
+    });
   });
 }
 
