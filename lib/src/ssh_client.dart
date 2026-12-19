@@ -459,6 +459,8 @@ class SSHClient {
 
   final _authMethodsLeft = Queue<SSHAuthMethod>();
 
+  final _triedAuthMethods = <SSHAuthMethod>{};
+
   final _signersLeft = Queue<SSHSigner>();
 
   /// The key last offered without a signature, until the server answers.
@@ -1692,7 +1694,10 @@ class SSHClient {
   ///   supported alternatives preserved behind all primary candidates (modern
   ///   alternatives before SHA-1) so signing failures or per-user `Match`
   ///   restrictions can still fall back while modern servers never see SHA-1
-  ///   probes on success.
+  ///   probes on success. Per RFC 8308 §3.1, if a key has no advertised match
+  ///   at all, its client-enabled non-SHA-1 algorithms are queued as a deferred
+  ///   fallback after advertised modern candidates (and before SHA-1) so a
+  ///   server omitting e.g. `ssh-ed25519` from `server-sig-algs` still works.
   /// - When the server sent no `EXT_INFO` (pre-RFC-8308 legacy daemons), each
   ///   key tries its modern algorithms before its SHA-1 fallback so an early
   ///   authorized RSA key reaches `ssh-rsa` before `MaxAuthTries` is exhausted.
@@ -1700,21 +1705,44 @@ class SSHClient {
     final orderedAlgos = _orderedPubkeyAlgorithms();
     final serverSigAlgs = _transport.serverSigAlgs;
     final deferredModernFallbacks = <SSHSigner>[];
+    final deferredUnlistedModernFallbacks = <SSHSigner>[];
     final deferredSha1Fallbacks = <SSHSigner>[];
 
-    void enqueueCandidates(List<SSHSigner> candidates) {
-      if (candidates.isEmpty) return;
-      if (serverSigAlgs != null) {
-        _signersLeft.add(candidates.first);
-        for (final fallback in candidates.skip(1)) {
+    void enqueueGroup(
+      List<SSHSigner> advertised,
+      List<SSHSigner> unlistedModern,
+    ) {
+      if (advertised.isNotEmpty) {
+        final hasModern =
+            advertised.any((s) => !_isLegacySha1Algorithm(s.type));
+        if (!hasModern) {
+          // Defer SHA-1-only keys behind all modern candidates (including
+          // unlisted modern fallbacks) even without server-sig-algs.
+          deferredSha1Fallbacks.addAll(advertised);
+          return;
+        }
+        if (serverSigAlgs == null) {
+          _signersLeft.addAll(advertised);
+          return;
+        }
+        final orderedModernFirst = [
+          for (final s in advertised)
+            if (!_isLegacySha1Algorithm(s.type)) s,
+          for (final s in advertised)
+            if (_isLegacySha1Algorithm(s.type)) s,
+        ];
+        _signersLeft.add(orderedModernFirst.first);
+        for (final fallback in orderedModernFirst.skip(1)) {
           if (_isLegacySha1Algorithm(fallback.type)) {
             deferredSha1Fallbacks.add(fallback);
           } else {
             deferredModernFallbacks.add(fallback);
           }
         }
-      } else {
-        _signersLeft.addAll(candidates);
+      } else if (unlistedModern.isNotEmpty) {
+        // Keep only the preferred modern algorithm per unlisted key so a
+        // key with multiple variants does not multiply MaxAuthTries probes.
+        deferredUnlistedModernFallbacks.add(unlistedModern.first);
       }
     }
 
@@ -1724,29 +1752,39 @@ class SSHClient {
         return;
       }
       final candidates = <SSHSigner>[];
+      final unlistedModern = <SSHSigner>[];
       for (final algo in orderedAlgos) {
         if (algo.isCertificate) continue;
+        final signer = key.signerFor(algo.name);
+        if (signer == null) continue;
         if (serverSigAlgs != null &&
             !_serverAcceptsPubkey(serverSigAlgs, algo)) {
+          if (!_isLegacySha1Algorithm(algo.name)) {
+            unlistedModern.add(signer);
+          }
           continue;
         }
-        final signer = key.signerFor(algo.name);
-        if (signer != null) candidates.add(signer);
+        candidates.add(signer);
       }
-      enqueueCandidates(candidates);
+      enqueueGroup(candidates, unlistedModern);
     }
 
     void enqueueAgentIdentity(SSHAgentIdentity identity) {
       final candidates = <SSHSigner>[];
+      final unlistedModern = <SSHSigner>[];
       for (final algo in orderedAlgos) {
+        final signer = identity.signerFor(algo.name);
+        if (signer == null) continue;
         if (serverSigAlgs != null &&
             !_serverAcceptsPubkey(serverSigAlgs, algo)) {
+          if (!_isLegacySha1Algorithm(algo.name)) {
+            unlistedModern.add(signer);
+          }
           continue;
         }
-        final signer = identity.signerFor(algo.name);
-        if (signer != null) candidates.add(signer);
+        candidates.add(signer);
       }
-      enqueueCandidates(candidates);
+      enqueueGroup(candidates, unlistedModern);
     }
 
     for (final key in _identitiesSnapshot) {
@@ -1756,20 +1794,25 @@ class SSHClient {
     // Group non-agent custom signers only by exact wire blob so a plain RSA
     // key and its certificate remain distinct credentials (unlike post-
     // `partialSuccess` pruning, which uses `_samePublicKey`).
-    final customGroups =
-        <({Uint8List keyBlob, List<({SSHSigner signer, int rank})> entries})>[];
+    final customGroups = <({
+      Uint8List keyBlob,
+      List<({SSHSigner signer, int rank, bool advertised})> entries,
+    })>[];
 
     void flushCustomGroups() {
       for (final group in customGroups) {
         group.entries.sort((a, b) => a.rank.compareTo(b.rank));
-        final hasModern =
-            group.entries.any((e) => !_isLegacySha1Algorithm(e.signer.type));
-        final ordered = [for (final entry in group.entries) entry.signer];
-        if (!hasModern) {
-          deferredSha1Fallbacks.addAll(ordered);
-        } else {
-          enqueueCandidates(ordered);
-        }
+        enqueueGroup(
+          [
+            for (final entry in group.entries)
+              if (entry.advertised) entry.signer,
+          ],
+          [
+            for (final entry in group.entries)
+              if (!entry.advertised && !_isLegacySha1Algorithm(entry.signer.type))
+                entry.signer,
+          ],
+        );
       }
       customGroups.clear();
     }
@@ -1788,14 +1831,12 @@ class SSHClient {
         }
       }
       if (matchedIndex < 0) continue;
-      if (serverSigAlgs != null &&
-          !_serverAcceptsPubkey(serverSigAlgs, orderedAlgos[matchedIndex])) {
-        continue;
-      }
+      final advertised = serverSigAlgs == null ||
+          _serverAcceptsPubkey(serverSigAlgs, orderedAlgos[matchedIndex]);
       final keyBlob = Uint8List.fromList(signer.publicKey);
       ({
         Uint8List keyBlob,
-        List<({SSHSigner signer, int rank})> entries
+        List<({SSHSigner signer, int rank, bool advertised})> entries,
       })? existing;
       for (final group in customGroups) {
         if (group.keyBlob.equals(keyBlob)) {
@@ -1804,11 +1845,15 @@ class SSHClient {
         }
       }
       if (existing != null) {
-        existing.entries.add((signer: signer, rank: matchedIndex));
+        existing.entries.add(
+          (signer: signer, rank: matchedIndex, advertised: advertised),
+        );
       } else {
         customGroups.add((
           keyBlob: keyBlob,
-          entries: [(signer: signer, rank: matchedIndex)],
+          entries: [
+            (signer: signer, rank: matchedIndex, advertised: advertised),
+          ],
         ));
       }
     }
@@ -1820,6 +1865,7 @@ class SSHClient {
 
     _signersLeft
       ..addAll(deferredModernFallbacks)
+      ..addAll(deferredUnlistedModernFallbacks)
       ..addAll(deferredSha1Fallbacks);
   }
 
@@ -1884,12 +1930,9 @@ class SSHClient {
     }
 
     if (_authMethodsLeft.isEmpty) {
-      final triedMethods = [
-        if (_currentAuthMethod != null) _currentAuthMethod!.name,
-        ...SSHAuthMethod.values
-            .where((m) => m != SSHAuthMethod.none && m != _currentAuthMethod)
-            .map((m) => m.name)
-      ].join(', ');
+      final triedMethods = _triedAuthMethods.isEmpty
+          ? '(none)'
+          : _triedAuthMethods.map((m) => m.name).join(', ');
 
       final signError = _signError;
       return _authenticated.completeError(
@@ -1921,6 +1964,7 @@ class SSHClient {
   void _authWithNone() {
     printDebug?.call('SSHClient._authWithNone');
     _authAttempts++;
+    _triedAuthMethods.add(SSHAuthMethod.none);
 
     // RFC 4252: The main purpose of sending "none" is to get the list
     // of supported methods from the server
@@ -1948,6 +1992,7 @@ class SSHClient {
       return;
     }
 
+    _triedAuthMethods.add(SSHAuthMethod.password);
     _sendMessage(
       SSH_Message_Userauth_Request.password(user: username, password: password),
     );
@@ -1966,6 +2011,7 @@ class SSHClient {
     }
 
     _authAttempts++;
+    _triedAuthMethods.add(SSHAuthMethod.publicKey);
 
     _lastSignedPublicKey = null;
     final signer = _offered = _signersLeft.removeFirst();
@@ -2028,6 +2074,7 @@ class SSHClient {
   void _authWithKeyboardInteractive() {
     printDebug?.call('SSHClient._authWithKeyboardInteractive');
     _authAttempts++;
+    _triedAuthMethods.add(SSHAuthMethod.keyboardInteractive);
     _sendMessage(
       SSH_Message_Userauth_Request.keyboardInteractive(user: username),
     );
@@ -2052,27 +2099,29 @@ class SSHClient {
     }
 
     try {
+      final publicKeyBytes = keyPair.toPublicKey().encode();
       final challenge = _transport.composeHostbasedChallenge(
         username: username,
         service: 'ssh-connection',
         publicKeyAlgorithm: keyPair.type,
-        publicKey: keyPair.toPublicKey().encode(),
+        publicKey: publicKeyBytes,
         hostName: hostName!,
         userNameOnClientHost: userNameOnClientHost!,
       );
 
-      final signature = keyPair.sign(challenge);
+      final signatureBytes = keyPair.sign(challenge).encode();
 
       printDebug?.call('Attempting hostbased auth with ${keyPair.type}');
+      _triedAuthMethods.add(SSHAuthMethod.hostbased);
 
       _sendMessage(
         SSH_Message_Userauth_Request.hostbased(
           username: username,
           publicKeyAlgorithm: keyPair.type,
-          publicKey: keyPair.toPublicKey().encode(),
+          publicKey: publicKeyBytes,
           hostName: hostName!,
           userNameOnClientHost: userNameOnClientHost!,
-          signature: signature.encode(),
+          signature: signatureBytes,
         ),
       );
     } catch (e, stack) {
