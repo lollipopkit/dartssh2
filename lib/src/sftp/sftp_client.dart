@@ -46,6 +46,7 @@ class SftpClient {
     // Marks it handled without hiding it: a later listener still receives the
     // error, so adding a public `done` would work.
     _done.future.ignore();
+    _handshake.future.ignore();
     _startHandshake();
     _channel.stream.listen(
       _handleData,
@@ -58,6 +59,9 @@ class SftpClient {
           waiter.completeError(e);
         }
         _replyWaiters.clear();
+        if (!_handshake.isCompleted) {
+          _handshake.completeError(e);
+        }
         try {
           _done.completeError(e);
         } on StateError {
@@ -70,6 +74,9 @@ class SftpClient {
           waiter.completeError(error);
         }
         _replyWaiters.clear();
+        if (!_handshake.isCompleted) {
+          _handshake.completeError(error, StackTrace.current);
+        }
         try {
           _done.complete();
         } on StateError {
