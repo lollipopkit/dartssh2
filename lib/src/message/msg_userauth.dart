@@ -393,7 +393,7 @@ class SSH_Message_Userauth_Banner extends SSHMessage {
   factory SSH_Message_Userauth_Banner.decode(Uint8List bytes) {
     final reader = SSHMessageReader(bytes);
     reader.skip(1);
-    final message = reader.readUtf8();
+    final message = reader.readText();
     final language = reader.readUtf8();
     return SSH_Message_Userauth_Banner(
       message: message,
@@ -430,7 +430,7 @@ class SSH_Message_Userauth_Passwd_ChangeReq extends SSHMessage {
   factory SSH_Message_Userauth_Passwd_ChangeReq.decode(Uint8List bytes) {
     final reader = SSHMessageReader(bytes);
     reader.skip(1);
-    final prompt = reader.readUtf8();
+    final prompt = reader.readText();
     return SSH_Message_Userauth_Passwd_ChangeReq(
       prompt: prompt,
     );
@@ -507,14 +507,14 @@ class SSH_Message_Userauth_InfoRequest implements SSHMessage {
   factory SSH_Message_Userauth_InfoRequest.decode(Uint8List bytes) {
     final reader = SSHMessageReader(bytes);
     reader.skip(1);
-    final name = reader.readUtf8();
-    final instruction = reader.readUtf8();
+    final name = reader.readText();
+    final instruction = reader.readText();
     final lang = reader.readUtf8();
 
     final prompts = <SSHUserInfoPrompt>[];
     final promptCount = reader.readUint32();
     for (var i = 0; i < promptCount; i++) {
-      final prompt = reader.readUtf8();
+      final prompt = reader.readText();
       final echo = reader.readBool();
       prompts.add(SSHUserInfoPrompt(prompt, echo));
     }

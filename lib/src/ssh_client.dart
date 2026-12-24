@@ -255,7 +255,10 @@ class SSHClient {
   /// preset.
   final Duration? handshakeTimeout;
 
-  /// Maximum time to wait for authentication after the transport is ready.
+  /// Maximum time to wait for the server while authenticating, once the
+  /// transport is ready. Paused while an answer is awaited ([onPasswordRequest],
+  /// [onUserInfoRequest], [onChangePasswordRequest], a signer), which a person
+  /// may have to give, and started again after it.
   /// This is null unless explicitly provided; [defaultAuthTimeout] is an
   /// opt-in preset.
   final Duration? authTimeout;
@@ -429,6 +432,14 @@ class SSHClient {
 
   final _hostbasedKeyPairsLeft = Queue<SSHKeyPair>();
   Timer? _authTimeoutTimer;
+
+  /// The password the server has yet to answer, and the last it refused.
+  String? _passwordSent;
+  String? _passwordRefused;
+
+  /// Whether [onPasswordRequest] may have another to give.
+  var _passwordsLeft = true;
+
   Timer? _handshakeTimeoutTimer;
   int _authAttempts = 0;
 
@@ -943,11 +954,27 @@ class SSHClient {
   void _beginAuthPhase() {
     if (_authPhaseStarted) return;
     _authPhaseStarted = true;
-    final authTimeout = this.authTimeout;
-    if (authTimeout != null) {
-      _authTimeoutTimer = Timer(authTimeout, _handleAuthTimeout);
-    }
+    _startAuthTimer();
     _requestAuthentication();
+  }
+
+  void _startAuthTimer() {
+    final authTimeout = this.authTimeout;
+    if (authTimeout == null || _authenticated.isCompleted || isClosed) return;
+    _authTimeoutTimer?.cancel();
+    _authTimeoutTimer = Timer(authTimeout, _handleAuthTimeout);
+  }
+
+  /// What [ask] answers, with [authTimeout] paused: the user may be asked, and
+  /// the time they take is not the network's.
+  Future<T> _asked<T>(FutureOr<T> Function() ask) async {
+    _authTimeoutTimer?.cancel();
+    _authTimeoutTimer = null;
+    try {
+      return await ask();
+    } finally {
+      _startAuthTimer();
+    }
   }
 
   void _handleTransportClosed(SSHError? error) {
@@ -1166,6 +1193,13 @@ class SSHClient {
     if (message.partialSuccess && signedKey != null) {
       _signersLeft.removeWhere((s) => _samePublicKey(s.publicKey, signedKey));
     }
+    if (message.partialSuccess) {
+      _passwordRefused = null;
+      _passwordsLeft = true;
+    } else if (_currentAuthMethod == SSHAuthMethod.password) {
+      _passwordRefused = _passwordSent;
+    }
+    _passwordSent = null;
 
     // RFC 4252: Process the list of methods that can continue
     final availableMethods = message.methodsLeft;
@@ -1217,7 +1251,8 @@ class SSHClient {
       return _tryNextAuthMethod();
     }
 
-    final response = await onChangePasswordRequest!(message.prompt);
+    final response =
+        await _asked(() => onChangePasswordRequest!(message.prompt));
     if (response == null) {
       printDebug?.call('Password change canceled, trying next method');
       return _tryNextAuthMethod();
@@ -1235,8 +1270,10 @@ class SSHClient {
     final message = SSH_Message_Userauth_InfoRequest.decode(payload);
     printTrace?.call('<- $socket: $message');
 
-    final responses = await onUserInfoRequest!(
-      SSHUserInfoRequest(message.name, message.instruction, message.prompts),
+    final responses = await _asked(
+      () => onUserInfoRequest!(
+        SSHUserInfoRequest(message.name, message.instruction, message.prompts),
+      ),
     );
 
     if (responses == null) return _tryNextAuthMethod();
@@ -1984,14 +2021,18 @@ class SSHClient {
       return;
     }
 
-    _authAttempts++;
-
-    final password = await onPasswordRequest!();
-    if (password == null) {
+    final password = await _asked(() => onPasswordRequest!());
+    // The one just refused is a stored one, given each time it is asked for.
+    // Sent again until the server hangs up, it locks the account or gets this
+    // address banned, and no other method has its turn.
+    if (password == null || password == _passwordRefused) {
+      _passwordsLeft = false;
       _tryNextAuthMethod();
       return;
     }
 
+    _authAttempts++;
+    _passwordSent = password;
     _triedAuthMethods.add(SSHAuthMethod.password);
     _sendMessage(
       SSH_Message_Userauth_Request.password(user: username, password: password),
@@ -2051,7 +2092,7 @@ class SSHClient {
 
     final Uint8List signature;
     try {
-      signature = await signer.sign(challenge);
+      signature = await _asked(() => signer.sign(challenge));
     } catch (e) {
       printDebug?.call('SSHClient: signing with ${signer.type} failed: $e');
       _signError = e;
@@ -2142,7 +2183,7 @@ class SSHClient {
       serverMethods: serverMethods,
       hasUntriedKeys: _signersLeft.isNotEmpty,
       hasUntriedHostbasedKeys: _hostbasedKeyPairsLeft.isNotEmpty,
-      canSupplyPassword: onPasswordRequest != null,
+      canSupplyPassword: onPasswordRequest != null && _passwordsLeft,
       canAnswerUserInfo: onUserInfoRequest != null,
       hasHostbasedIdentity: hostName != null && userNameOnClientHost != null,
       onNote: printDebug,
@@ -2222,6 +2263,7 @@ class SSHClient {
   ) async {
     final message = await _waitChannelOpenReply(localChannelId);
     if (message is SSH_Message_Channel_Open_Failure) {
+      _channelIdAllocator.release(localChannelId);
       throw SSHChannelOpenError(message.reasonCode, message.description);
     }
 

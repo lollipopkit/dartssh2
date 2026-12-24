@@ -39,6 +39,17 @@ void main() {
       expect(kex.e, isNotNull);
     });
 
+    test('group 16 is the prime of RFC 3526', () {
+      // 2^n - 2^(n-64) - 1 + 2^64 * (floor(2^(n-130) * pi) + c): but for c,
+      // the bits over the lowest 64 are those group 18 starts with.
+      final p = SSHKexDH.group16().p;
+      final pi = SSHKexDH.group18().p >> (8192 - 4096 + 64);
+      expect(p.bitLength, 4096);
+      expect((p >> 64) - pi, BigInt.from(240904 - 1));
+      expect(p.toUnsigned(64), BigInt.from(-1).toUnsigned(64));
+      expect(BigInt.two.modPow(p - BigInt.one, p), BigInt.one);
+    });
+
     test('should throw ArgumentError for invalid secretBits', () {
       expect(
         () => SSHKexDH(p: _group1Prime, g: BigInt.from(2), secretBits: 159),
