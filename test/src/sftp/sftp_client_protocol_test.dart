@@ -906,6 +906,40 @@ void main() {
       harness.dispose();
     });
 
+    test('write() fails when its source does', () async {
+      final harness = _SftpHarness();
+      await harness.nextOutgoingPacket();
+      harness.sendResponsePacket(SftpVersionPacket(3));
+      await harness.client.handshake;
+
+      final fileFuture = harness.client.open('/tmp/file');
+      final open = SftpOpenPacket.decode(await harness.nextOutgoingPacket());
+      harness.sendResponsePacket(
+        SftpHandlePacket(open.requestId, Uint8List.fromList([1, 2, 3])),
+      );
+      final file = await fileFuture;
+
+      final source = StreamController<Uint8List>();
+      final writer = file.write(source.stream);
+      final failed = expectLater(writer.done, throwsA(isA<StateError>()));
+      source.add(Uint8List.fromList('ABCD'.codeUnits));
+      final write = SftpWritePacket.decode(await harness.nextOutgoingPacket());
+      harness.sendResponsePacket(
+        SftpStatusPacket(
+          requestId: write.requestId,
+          code: SftpStatusCode.ok,
+          message: 'ok',
+        ),
+      );
+      source.addError(StateError('disk pulled out'));
+      unawaited(source.close());
+
+      await failed;
+      // Ending it again is no error of its own.
+      await writer.abort();
+      harness.dispose();
+    });
+
     test('rename uses posix-rename extension when advertised', () async {
       final harness = _SftpHarness();
       await harness.nextOutgoingPacket();

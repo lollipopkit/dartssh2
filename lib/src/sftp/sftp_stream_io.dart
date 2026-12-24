@@ -58,8 +58,9 @@ class SftpFileWriter with DoneFuture {
     assert(_chunkSize > 0, 'chunkSize must be positive');
     assert(_maxBytesOnTheWire > 0, 'maxBytesOnTheWire must be positive');
 
-    _subscription =
-        stream.transform(MaxChunkSize(_chunkSize)).listen(_handleLocalData);
+    _subscription = stream
+        .transform(MaxChunkSize(_chunkSize))
+        .listen(_handleLocalData, onError: _handleError);
 
     _subscription.onDone(_handleLocalDone);
   }
@@ -88,6 +89,9 @@ class SftpFileWriter with DoneFuture {
   ///
   /// - All data from [stream] has been written to [file]
   /// - Or the write operation has been aborted by calling [abort].
+  ///
+  /// Completes with an error when a write fails, or [stream] does: [file] then
+  /// holds only a part of it.
   @override
   Future<void> get done => _doneCompleter.future;
 
@@ -99,7 +103,7 @@ class SftpFileWriter with DoneFuture {
   ///
   /// Calling [abort] will make [done] to complete immediately.
   Future<void> abort() async {
-    _doneCompleter.complete();
+    if (!_doneCompleter.isCompleted) _doneCompleter.complete();
     await _subscription.cancel();
   }
 
@@ -160,11 +164,16 @@ class SftpFileWriter with DoneFuture {
         _doneCompleter.complete();
       }
     } catch (e, st) {
-      if (!_doneCompleter.isCompleted) {
-        _doneCompleter.completeError(e, st);
-      }
-      await _subscription.cancel();
+      await _handleError(e, st);
     }
+  }
+
+  /// Ends the operation with [error]: a write failed, or [stream] did.
+  Future<void> _handleError(Object error, StackTrace stackTrace) async {
+    if (!_doneCompleter.isCompleted) {
+      _doneCompleter.completeError(error, stackTrace);
+    }
+    await _subscription.cancel();
   }
 
   /// Handles the completion of the data stream.
@@ -175,7 +184,7 @@ class SftpFileWriter with DoneFuture {
   /// if no more data remains to be processed.
   void _handleLocalDone() {
     _streamDone = true;
-    if (_bytesSent == _bytesAcked) {
+    if (_bytesSent == _bytesAcked && !_doneCompleter.isCompleted) {
       _doneCompleter.complete();
     }
   }
