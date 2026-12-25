@@ -44,6 +44,58 @@ void main() {
       client.close();
     });
 
+    test('takes the version after other lines, whole or in parts', () async {
+      for (final chunks in [
+        ['Authorized use only.\r\n\r\nSSH-2.0-Gateway\r\n'],
+        ['Authorized use', ' only.\n', 'SSH-2.0-Gate', 'way\n'],
+      ]) {
+        final socket = _FakeSSHSocket();
+        final client = SSHClient(socket, username: 'demo');
+        for (final chunk in chunks) {
+          socket.addIncoming(chunk);
+          await Future<void>.delayed(Duration.zero);
+        }
+        await _pumpUntil(() => client.remoteVersion != null);
+        expect(client.remoteVersion, 'SSH-2.0-Gateway');
+        client.close();
+      }
+    });
+
+    Matcher handshakeError(String message) => throwsA(
+          predicate((error) {
+            if (error is! SSHAuthAbortError) return false;
+            final reason = error.reason;
+            return reason is SSHHandshakeError &&
+                reason.message.contains(message);
+          }),
+        );
+
+    test('says what a server said that closed instead', () async {
+      final socket = _FakeSSHSocket();
+      final client = SSHClient(socket, username: 'demo');
+      final refused = expectLater(
+        client.authenticated,
+        handshakeError('Exceeded MaxStartups'),
+      );
+      socket.addIncoming('Exceeded MaxStartups\r\n');
+      await Future<void>.delayed(Duration.zero);
+      socket.endIncoming();
+      await refused;
+    });
+
+    test('gives up on a server that never comes to its version', () async {
+      final socket = _FakeSSHSocket();
+      final client = SSHClient(socket, username: 'demo');
+      final refused = expectLater(
+        client.authenticated,
+        handshakeError('too long'),
+      );
+      for (var i = 0; i < 200; i++) {
+        socket.addIncoming('${'x' * 98}\r\n');
+      }
+      await refused;
+    });
+
     test('does not busy loop on partial packet after handshake', () async {
       final socket = _FakeSSHSocket();
       final client = SSHClient(
@@ -129,6 +181,9 @@ class _FakeSSHSocket implements SSHSocket {
   void addIncoming(String data) {
     _inputController.add(Uint8List.fromList(latin1.encode(data)));
   }
+
+  /// The server closes its side.
+  void endIncoming() => unawaited(_inputController.close());
 
   void addRawIncoming(Uint8List data) {
     _inputController.add(data);
