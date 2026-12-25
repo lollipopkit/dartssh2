@@ -897,9 +897,11 @@ class RsaKeyPair {
 
     try {
       return RsaPrivateKey.decode(keyBlob);
-    } on UnsupportedError {
-      rethrow;
     } catch (e) {
+      // Nothing in this format says whether the passphrase was right: with
+      // another one, what comes out is no key.
+      if (isEncrypted) throw SSHKeyDecryptError('Invalid passphrase', e);
+      if (e is UnsupportedError) rethrow;
       throw SSHKeyDecodeError('Failed to decode private key', e);
     }
   }

@@ -24,7 +24,7 @@ class SSH_Message_Disconnect extends SSHMessage {
     final reader = SSHMessageReader(bytes);
     reader.skip(1);
     final reasonCode = reader.readUint32();
-    final description = reader.readUtf8();
+    final description = reader.readText();
     final language = reader.readUtf8();
     return SSH_Message_Disconnect(
       reasonCode: reasonCode,

@@ -345,7 +345,7 @@ class SSH_Message_Channel_Open_Failure implements SSHMessage {
     reader.skip(1);
     final recipientChannel = reader.readUint32();
     final reasonCode = reader.readUint32();
-    final description = reader.readUtf8();
+    final description = reader.readText();
     final languageTag = reader.readUtf8();
     return SSH_Message_Channel_Open_Failure(
       recipientChannel: recipientChannel,
@@ -915,7 +915,7 @@ class SSH_Message_Channel_Request implements SSHMessage {
       case SSHChannelRequestType.exitSignal:
         final exitSignalName = reader.readUtf8();
         final coreDumped = reader.readBool();
-        final errorMessage = reader.readUtf8();
+        final errorMessage = reader.readText();
         final languageTag = reader.readUtf8();
         return SSH_Message_Channel_Request.exitSignal(
           recipientChannel: recipientChannel,

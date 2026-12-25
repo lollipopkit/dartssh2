@@ -117,6 +117,10 @@ class SSHMessageReader {
     return utf8.decode(readString(), allowMalformed: allowMalformed);
   }
 
+  /// Text for a person to read. Often the bytes of a file on the server
+  /// (`/etc/issue.net`), in whatever encoding that is: not a protocol error.
+  String readText() => readUtf8(allowMalformed: true);
+
   List<String> readNameList() {
     final string = utf8.decode(readString());
     final list = string.split(',');

@@ -136,6 +136,13 @@ MAA=
     expect(keypair.single, isA<RsaPrivateKey>());
   });
 
+  test('a wrong passphrase for an RSA PEM key is told from a broken key', () {
+    expect(
+      () => SSHKeyPair.fromPem(rsaPrivateEncrypted, '$rsaPassphrase-typo'),
+      throwsA(isA<SSHKeyDecryptError>()),
+    );
+  });
+
   test('SSHKeyPair.fromPem accepts RSA key with malformed comment', () async {
     expect(SSHKeyPair.isEncryptedPem(rsaPrivateOpenSSHWithMalformedComment),
         false);
