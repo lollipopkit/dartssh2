@@ -58,11 +58,13 @@ class SftpFileWriter with DoneFuture {
     assert(_chunkSize > 0, 'chunkSize must be positive');
     assert(_maxBytesOnTheWire > 0, 'maxBytesOnTheWire must be positive');
 
-    _subscription = stream
-        .transform(MaxChunkSize(_chunkSize))
-        .listen(_handleLocalData, onError: _handleError);
-
-    _subscription.onDone(_handleLocalDone);
+    // Keep cancelOnError: false so _handleError owns cancellation and can
+    // catch any error thrown by the source stream's onCancel handler.
+    _subscription = stream.transform(MaxChunkSize(_chunkSize)).listen(
+          _handleLocalData,
+          onError: _handleError,
+          onDone: _handleLocalDone,
+        );
   }
 
   /// The subscription for [stream]. We use this to pause and resume the data
@@ -130,6 +132,7 @@ class SftpFileWriter with DoneFuture {
   /// progress callback. Finally, it checks if all data has been acknowledged
   /// and completes the operation if done.
   Future<void> _handleLocalData(Uint8List chunk) async {
+    if (_doneCompleter.isCompleted) return;
     try {
       if (_bytesOnTheWire >= _maxBytesOnTheWire) {
         _subscription.pause();
@@ -141,15 +144,19 @@ class SftpFileWriter with DoneFuture {
       int retries = 0;
       const maxRetries = 3;
       while (retries < maxRetries) {
+        if (_doneCompleter.isCompleted) return;
         try {
           await file.writeBytes(chunk, offset: chunkWriteOffset);
           break;
         } catch (e) {
+          if (_doneCompleter.isCompleted) return;
           retries++;
           if (retries >= maxRetries) rethrow;
           await Future.delayed(Duration(milliseconds: 100 * retries));
         }
       }
+
+      if (_doneCompleter.isCompleted) return;
 
       _bytesAcked += chunk.length;
       onProgress?.call(_bytesAcked);
@@ -173,7 +180,9 @@ class SftpFileWriter with DoneFuture {
     if (!_doneCompleter.isCompleted) {
       _doneCompleter.completeError(error, stackTrace);
     }
-    await _subscription.cancel();
+    try {
+      await _subscription.cancel();
+    } catch (_) {}
   }
 
   /// Handles the completion of the data stream.

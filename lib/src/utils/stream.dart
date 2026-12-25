@@ -11,23 +11,48 @@ class MaxChunkSize extends StreamTransformerBase<Uint8List, Uint8List> {
   final int size;
 
   @override
-  Stream<Uint8List> bind(Stream<Uint8List> stream) async* {
-    await for (var chunk in stream) {
-      if (chunk.length < size) {
-        yield chunk;
-        continue;
-      }
+  Stream<Uint8List> bind(Stream<Uint8List> stream) {
+    late final StreamController<Uint8List> controller;
+    StreamSubscription<Uint8List>? subscription;
 
-      final blocks = chunk.length ~/ size;
+    controller = StreamController<Uint8List>(
+      onListen: () {
+        subscription = stream.listen(
+          (chunk) {
+            if (chunk.length <= size) {
+              controller.add(chunk);
+              return;
+            }
 
-      for (var i = 0; i < blocks; i++) {
-        yield Uint8List.sublistView(chunk, i * size, (i + 1) * size);
-      }
+            final blocks = chunk.length ~/ size;
 
-      if (blocks * size < chunk.length) {
-        yield Uint8List.sublistView(chunk, blocks * size);
-      }
-    }
+            for (var i = 0; i < blocks; i++) {
+              controller.add(
+                Uint8List.sublistView(chunk, i * size, (i + 1) * size),
+              );
+            }
+
+            if (blocks * size < chunk.length) {
+              controller.add(Uint8List.sublistView(chunk, blocks * size));
+            }
+          },
+          onError: controller.addError,
+          onDone: () {
+            subscription = null;
+            controller.close();
+          },
+        );
+      },
+      onPause: () => subscription?.pause(),
+      onResume: () => subscription?.resume(),
+      onCancel: () {
+        final sub = subscription;
+        subscription = null;
+        return sub?.cancel();
+      },
+    );
+
+    return controller.stream;
   }
 }
 
