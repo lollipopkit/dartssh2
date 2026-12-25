@@ -93,7 +93,8 @@ void main() {
       expect(uncaught, isEmpty);
     });
 
-    test('a channel closed before version fails handshake and requests', () async {
+    test('a channel closed before version fails handshake and requests',
+        () async {
       final harness = _SftpHarness();
       await harness.nextOutgoingPacket();
 
@@ -120,7 +121,8 @@ void main() {
       harness.dispose();
     });
 
-    test('a channel closed before handshake does not leak an unhandled error', () async {
+    test('a channel closed before handshake does not leak an unhandled error',
+        () async {
       final uncaught = <Object>[];
       await runZonedGuarded(() async {
         final harness = _SftpHarness();
@@ -906,6 +908,141 @@ void main() {
       harness.dispose();
     });
 
+    test('write() fails when its source does', () async {
+      final harness = _SftpHarness();
+      await harness.nextOutgoingPacket();
+      harness.sendResponsePacket(SftpVersionPacket(3));
+      await harness.client.handshake;
+
+      final fileFuture = harness.client.open('/tmp/file');
+      final open = SftpOpenPacket.decode(await harness.nextOutgoingPacket());
+      harness.sendResponsePacket(
+        SftpHandlePacket(open.requestId, Uint8List.fromList([1, 2, 3])),
+      );
+      final file = await fileFuture;
+
+      final source = StreamController<Uint8List>();
+      final writer = file.write(source.stream);
+      final failed = expectLater(writer.done, throwsA(isA<StateError>()));
+      source.add(Uint8List.fromList('ABCD'.codeUnits));
+      final write = SftpWritePacket.decode(await harness.nextOutgoingPacket());
+      harness.sendResponsePacket(
+        SftpStatusPacket(
+          requestId: write.requestId,
+          code: SftpStatusCode.ok,
+          message: 'ok',
+        ),
+      );
+      source.addError(StateError('disk pulled out'));
+      unawaited(source.close());
+
+      await failed;
+      // Ending it again is no error of its own.
+      await writer.abort();
+      harness.dispose();
+    });
+
+    test('write() does not leak unhandled error when onCancel fails', () async {
+      final uncaught = <Object>[];
+      await runZonedGuarded(() async {
+        final harness = _SftpHarness();
+        await harness.nextOutgoingPacket();
+        harness.sendResponsePacket(SftpVersionPacket(3));
+        await harness.client.handshake;
+
+        final fileFuture = harness.client.open('/tmp/file');
+        final open = SftpOpenPacket.decode(await harness.nextOutgoingPacket());
+        harness.sendResponsePacket(
+          SftpHandlePacket(open.requestId, Uint8List.fromList([1, 2, 3])),
+        );
+        final file = await fileFuture;
+
+        final source = StreamController<Uint8List>(
+          onCancel: () => Future<void>.error(StateError('cancel failed')),
+        );
+        final writer = file.write(source.stream);
+        final failed = expectLater(
+          writer.done,
+          throwsA(
+            isA<StateError>()
+                .having((e) => e.message, 'message', 'disk pulled out'),
+          ),
+        );
+        source.addError(StateError('disk pulled out'));
+        await failed;
+        await Future<void>.delayed(Duration.zero);
+        harness.dispose();
+      }, (error, _) => uncaught.add(error));
+
+      expect(uncaught, isEmpty);
+    });
+
+    test(
+      'write() ignores late in-flight ack and stops retrying after settling',
+      () async {
+        final harness = _SftpHarness();
+        await harness.nextOutgoingPacket();
+        harness.sendResponsePacket(SftpVersionPacket(3));
+        await harness.client.handshake;
+
+        final fileFuture = harness.client.open('/tmp/file');
+        final open = SftpOpenPacket.decode(await harness.nextOutgoingPacket());
+        harness.sendResponsePacket(
+          SftpHandlePacket(open.requestId, Uint8List.fromList([1, 2, 3])),
+        );
+        final file = await fileFuture;
+
+        // Case 1: in-flight write completes after source error must not fire
+        // onProgress.
+        final progress = <int>[];
+        final source = StreamController<Uint8List>();
+        final writer = file.write(
+          source.stream,
+          onProgress: progress.add,
+        );
+        final failed = expectLater(writer.done, throwsA(isA<StateError>()));
+        source.add(Uint8List.fromList('ABCD'.codeUnits));
+        final write =
+            SftpWritePacket.decode(await harness.nextOutgoingPacket());
+        source.addError(StateError('source broke'));
+        unawaited(source.close());
+        await failed;
+
+        harness.sendResponsePacket(
+          SftpStatusPacket(
+            requestId: write.requestId,
+            code: SftpStatusCode.ok,
+            message: 'ok',
+          ),
+        );
+        await pumpEventQueue();
+        expect(progress, isEmpty);
+
+        // Case 2: failed write must not retry after abort().
+        final source2 = StreamController<Uint8List>();
+        final writer2 = file.write(source2.stream);
+        var writesSent = 0;
+        final sub = harness.outgoingPackets.listen((_) => writesSent++);
+        source2.add(Uint8List.fromList('EFGH'.codeUnits));
+        final write2 =
+            SftpWritePacket.decode(await harness.nextOutgoingPacket());
+        harness.sendResponsePacket(
+          SftpStatusPacket(
+            requestId: write2.requestId,
+            code: SftpStatusCode.failure,
+            message: 'transient failure',
+          ),
+        );
+        await writer2.abort();
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        expect(writesSent, 1);
+        await sub.cancel();
+        unawaited(source2.close());
+
+        harness.dispose();
+      },
+    );
+
     test('rename uses posix-rename extension when advertised', () async {
       final harness = _SftpHarness();
       await harness.nextOutgoingPacket();
@@ -1044,6 +1181,8 @@ class _SftpHarness {
     }
     _outgoing.add(payload);
   }
+
+  Stream<Uint8List> get outgoingPackets => _outgoing.stream;
 
   Future<Uint8List> nextOutgoingPacket() => _outgoing.stream.first;
 
