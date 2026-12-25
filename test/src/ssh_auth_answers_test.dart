@@ -25,7 +25,9 @@ void main() {
     SSHPasswordRequestHandler? onPassword,
     SSHUserInfoRequestHandler? onUserInfo,
     SSHUserauthBannerHandler? onBanner,
+    SSHAgentClient? identityAgent,
     Duration? authTimeout,
+    bool sendServiceAccept = true,
   }) async {
     sent = [];
     client = SSHClient(
@@ -41,6 +43,7 @@ void main() {
             },
       onUserInfoRequest: onUserInfo,
       onUserauthBanner: onBanner,
+      identityAgent: identityAgent,
       authTimeout: authTimeout,
       printTrace: (line) {
         final method = RegExp(r'-> .*Userauth_Request\(.*methodName: ([\w-]+)')
@@ -53,8 +56,10 @@ void main() {
       client.transport,
       signer: SigningKey.generate(),
     );
-    client.handlePacket(SSH_Message_Service_Accept('ssh-userauth').encode());
-    await settle();
+    if (sendServiceAccept) {
+      client.handlePacket(SSH_Message_Service_Accept('ssh-userauth').encode());
+      await settle();
+    }
   }
 
   Future<void> refuse({
@@ -139,6 +144,127 @@ void main() {
     expect(await result, isA<SSHAuthAbortError>());
   });
 
+  test('authTimeout does not count time waiting for identityAgent.identities()',
+      () async {
+    final identities = Completer<List<SSHAgentIdentity>>();
+    final agent = _DelayedAgentClient(identities.future);
+    addTearDown(agent.close);
+
+    await signIn(
+      identityAgent: agent,
+      authTimeout: const Duration(milliseconds: 40),
+      sendServiceAccept: false,
+    );
+    client.handlePacket(SSH_Message_Service_Accept('ssh-userauth').encode());
+    await settle();
+
+    var failed = false;
+    final result = client.authenticated.then<Object?>(
+      (_) => null,
+      onError: (Object e) {
+        failed = true;
+        return e;
+      },
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 120));
+    expect(failed, isFalse);
+    identities.complete(const []);
+
+    // Once the agent responds, the server's timeout resumes.
+    expect(await result, isA<SSHAuthAbortError>());
+  });
+
+  test(
+      'transport closed while onPasswordRequest is pending does not throw '
+      'StateError', () async {
+    for (final reply in <String?>['secret', null]) {
+      final uncaught = <Object>[];
+      await runZonedGuarded(() async {
+        final password = Completer<String?>();
+        await signIn(onPassword: () => password.future);
+        final aborted = expectLater(
+          client.authenticated,
+          throwsA(isA<SSHAuthAbortError>()),
+        );
+        await refuse(left: ['password']);
+        client.close();
+        await aborted;
+
+        password.complete(reply);
+        await settle();
+      }, (error, _) => uncaught.add(error));
+
+      expect(uncaught, isEmpty);
+    }
+  });
+
+  test(
+      'transport closed while onUserInfoRequest is pending does not throw '
+      'StateError', () async {
+    for (final reply in <List<String>?>[
+      ['123456'],
+      null,
+    ]) {
+      final uncaught = <Object>[];
+      await runZonedGuarded(() async {
+        final answer = Completer<List<String>?>();
+        await signIn(onUserInfo: (_) => answer.future);
+        final aborted = expectLater(
+          client.authenticated,
+          throwsA(isA<SSHAuthAbortError>()),
+        );
+        await refuse(left: ['keyboard-interactive']);
+        client.handlePacket(SSH_Message_Userauth_InfoRequest(
+          name: '',
+          instruction: '',
+          lang: '',
+          prompts: [SSHUserInfoPrompt('Code: ', true)],
+        ).encode());
+        await settle();
+
+        client.close();
+        await aborted;
+
+        answer.complete(reply);
+        await settle();
+      }, (error, _) => uncaught.add(error));
+
+      expect(uncaught, isEmpty);
+    }
+  });
+
+  test('auth failure after refused password cancels authTimeout timer cleanly',
+      () async {
+    final timers = <Timer>[];
+    await runZoned(
+      () async {
+        await signIn(
+          onPassword: () => 'stored',
+          authTimeout: const Duration(seconds: 30),
+        );
+        final failed = expectLater(
+          client.authenticated,
+          throwsA(isA<SSHAuthFailError>()),
+        );
+        await refuse();
+        await refuse();
+        await failed;
+
+        expect(timers, isNotEmpty);
+        expect(timers.every((t) => !t.isActive), isTrue);
+      },
+      zoneSpecification: ZoneSpecification(
+        createTimer: (self, parent, zone, duration, f) {
+          final timer = parent.createTimer(zone, duration, f);
+          if (duration == const Duration(seconds: 30)) {
+            timers.add(timer);
+          }
+          return timer;
+        },
+      ),
+    );
+  });
+
   test('text in another encoding is no error', () async {
     final banners = <String>[];
     final prompts = <String>[];
@@ -200,4 +326,21 @@ void main() {
     ).encode());
     await opened;
   });
+}
+
+class _DelayedAgentClient extends SSHAgentClient {
+  _DelayedAgentClient(this._identitiesFuture)
+      : super(TestKexServer.nullSocket());
+
+  final Future<List<SSHAgentIdentity>> _identitiesFuture;
+
+  @override
+  Future<bool> bind(
+    SSHSessionBinding binding, {
+    bool forwarding = true,
+  }) async =>
+      false;
+
+  @override
+  Future<List<SSHAgentIdentity>> identities() => _identitiesFuture;
 }

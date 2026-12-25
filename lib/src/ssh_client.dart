@@ -911,7 +911,11 @@ class SSHClient {
   /// closed immediately.
   void close() {
     _handshakeTimeoutTimer?.cancel();
+    _handshakeTimeoutTimer = null;
     _authTimeoutTimer?.cancel();
+    _authTimeoutTimer = null;
+    _passwordSent = null;
+    _passwordRefused = null;
     _closeChannels();
     _transport.close();
   }
@@ -988,6 +992,8 @@ class SSHClient {
     _handshakeTimeoutTimer = null;
     _authTimeoutTimer?.cancel();
     _authTimeoutTimer = null;
+    _passwordSent = null;
+    _passwordRefused = null;
     if (!_authenticated.isCompleted) {
       final currentMethod = _currentAuthMethod != null
           ? "Current method: ${_currentAuthMethod!.name}"
@@ -1160,6 +1166,8 @@ class SSHClient {
     printDebug?.call('SSHClient._handleUserauthSuccess');
     _authTimeoutTimer?.cancel();
     _authTimeoutTimer = null;
+    _passwordSent = null;
+    _passwordRefused = null;
     _authenticated.complete();
     onAuthenticated?.call();
     _keepAlive?.start();
@@ -1177,6 +1185,8 @@ class SSHClient {
     if (_authenticated.isCompleted) return;
 
     _authTimeoutTimer = null;
+    _passwordSent = null;
+    _passwordRefused = null;
     _authenticated.completeError(
       SSHAuthAbortError('Authentication timed out'),
       StackTrace.current,
@@ -1253,6 +1263,7 @@ class SSHClient {
 
     final response =
         await _asked(() => onChangePasswordRequest!(message.prompt));
+    if (isClosed || _authenticated.isCompleted) return;
     if (response == null) {
       printDebug?.call('Password change canceled, trying next method');
       return _tryNextAuthMethod();
@@ -1275,6 +1286,7 @@ class SSHClient {
         SSHUserInfoRequest(message.name, message.instruction, message.prompts),
       ),
     );
+    if (isClosed || _authenticated.isCompleted) return;
 
     if (responses == null) return _tryNextAuthMethod();
 
@@ -1640,7 +1652,9 @@ class SSHClient {
 
   void _startAuthentication() => _catch(() async {
         final agentIdentities = await _fetchAgentKeys();
-        if (!_transport.isClosed) _beginAuthentication(agentIdentities);
+        if (!isClosed && !_authenticated.isCompleted) {
+          _beginAuthentication(agentIdentities);
+        }
       });
 
   /// [identityAgent]'s keys, asked for once its connection is bound here.
@@ -1650,7 +1664,8 @@ class SSHClient {
     try {
       final binding = _transport.sessionBinding;
       if (binding != null) await agent.bind(binding, forwarding: false);
-      return await agent.identities();
+      if (isClosed || _authenticated.isCompleted) return const [];
+      return await _asked(agent.identities);
     } catch (e) {
       printDebug?.call('SSHClient: the agent offers no keys: $e');
       _signError = e;
@@ -1953,9 +1968,13 @@ class SSHClient {
     printDebug?.call('SSHClient._tryNextAuthenticationMethod');
 
     if (_authAttempts >= maxAuthAttempts) {
-      _authenticated.completeError(
-        SSHAuthAbortError('Reached max attempts($maxAuthAttempts)'),
-      );
+      _authTimeoutTimer?.cancel();
+      _authTimeoutTimer = null;
+      if (!_authenticated.isCompleted) {
+        _authenticated.completeError(
+          SSHAuthAbortError('Reached max attempts($maxAuthAttempts)'),
+        );
+      }
       close();
       return;
     }
@@ -1967,18 +1986,25 @@ class SSHClient {
     }
 
     if (_authMethodsLeft.isEmpty) {
+      _authTimeoutTimer?.cancel();
+      _authTimeoutTimer = null;
+      _passwordSent = null;
+      _passwordRefused = null;
       final triedMethods = _triedAuthMethods.isEmpty
           ? '(none)'
           : _triedAuthMethods.map((m) => m.name).join(', ');
 
       final signError = _signError;
-      return _authenticated.completeError(
-        SSHAuthFailError(
-          'All authentication methods failed. Tried: $triedMethods'
-          '${signError == null ? '' : '; the last key could not be used: $signError'}',
-        ),
-        StackTrace.current,
-      );
+      if (!_authenticated.isCompleted) {
+        _authenticated.completeError(
+          SSHAuthFailError(
+            'All authentication methods failed. Tried: $triedMethods'
+            '${signError == null ? '' : '; the last key could not be used: $signError'}',
+          ),
+          StackTrace.current,
+        );
+      }
+      return;
     }
 
     _currentAuthMethod = _authMethodsLeft.removeFirst();
@@ -2022,6 +2048,7 @@ class SSHClient {
     }
 
     final password = await _asked(() => onPasswordRequest!());
+    if (isClosed || _authenticated.isCompleted) return;
     // The one just refused is a stored one, given each time it is asked for.
     // Sent again until the server hangs up, it locks the account or gets this
     // address banned, and no other method has its turn.
@@ -2096,10 +2123,10 @@ class SSHClient {
     } catch (e) {
       printDebug?.call('SSHClient: signing with ${signer.type} failed: $e');
       _signError = e;
-      if (!_transport.isClosed) _tryNextAuthMethod();
+      if (!isClosed && !_authenticated.isCompleted) _tryNextAuthMethod();
       return;
     }
-    if (_transport.isClosed) return;
+    if (isClosed || _authenticated.isCompleted) return;
 
     _lastSignedPublicKey = publicKey;
     _sendMessage(
