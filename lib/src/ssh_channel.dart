@@ -480,14 +480,19 @@ class SSHChannelController {
   });
 
   Future<void> flush() async {
-    if (!_done.isCompleted) {
-      final barrier = Completer<void>();
-      _flushBarriers.add(barrier);
-      _localStream.add(_SSHChannelFlushBarrier(barrier));
-      _uploadLoop.activate();
-      await barrier.future;
-    }
+    await sent();
     await onFlush?.call();
+  }
+
+  /// Completes once what was added so far has gone out, as the remote window
+  /// takes it.
+  Future<void> sent() async {
+    if (_done.isCompleted) return;
+    final barrier = Completer<void>();
+    _flushBarriers.add(barrier);
+    _localStream.add(_SSHChannelFlushBarrier(barrier));
+    _uploadLoop.activate();
+    await barrier.future;
   }
 
   void _failFlushBarriers(Object error) {
@@ -530,6 +535,11 @@ class SSHChannel {
 
   /// Force flush any buffered outgoing data on this channel to the socket.
   Future<void> flush() => _controller.flush();
+
+  /// Completes once the data added so far has been sent, which the remote
+  /// side's window holds back: what keeps a source from being read faster than
+  /// it can go out.
+  Future<void> get sent => _controller.sent();
 
   void setRequestHandler(SSHChannelRequestHandler handler) {
     _controller._requestHandler = handler;

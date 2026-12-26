@@ -367,7 +367,7 @@ class SSHTransport {
         final out =
             _encryptChaChaOpenSSH(packet, encKey, lenKey, _localPacketSN.value);
         _bytesSent += packet.length + localCipherType!.aeadTagSize;
-        socket.sink.add(out);
+        _write(out);
       } else {
         _sendAeadPacket(data, localCipherType!);
       }
@@ -423,11 +423,11 @@ class SSHTransport {
       _bytesSent +=
           packetLengthBytes.length + encryptedPayload.length + macBytes.length;
 
-      socket.sink.add(buffer.takeBytes());
+      _write(buffer.takeBytes());
     } else if (_encryptCipher == null) {
       final packet = SSHPacket.pack(data, align: SSHPacket.minAlign);
       _bytesSent += packet.length;
-      socket.sink.add(packet);
+      _write(packet);
     } else {
       final packetAlign = max(SSHPacket.minAlign, _encryptCipher!.blockSize);
       final packet = SSHPacket.pack(data, align: packetAlign);
@@ -445,7 +445,7 @@ class SSHTransport {
 
       _bytesSent += encryptedPacket.length + macBytes.length;
 
-      socket.sink.add(buffer.takeBytes());
+      _write(buffer.takeBytes());
     }
 
     _localPacketSN.increase();
@@ -492,7 +492,7 @@ class SSHTransport {
 
     final bytes = buffer.takeBytes();
     _bytesSent += bytes.length;
-    socket.sink.add(bytes);
+    _write(bytes);
   }
 
   int _alignedPaddingLength(int payloadLength, int align) {
@@ -577,9 +577,48 @@ class SSHTransport {
     socket.destroy();
   }
 
+  /// Whether the socket is being flushed. A `dart:io` one takes nothing then
+  /// ("StreamSink is bound to a stream"), and a packet that is lost once it is
+  /// encrypted puts both sides' ciphers out of step.
+  var _isFlushing = false;
+
+  /// The flush under way, while [_isFlushing].
+  var _flushing = Future<void>.value();
+
+  /// The one that follows it, for what is [_held].
+  Future<void>? _flushNext;
+
+  /// What was sent while [_isFlushing], in order.
+  final _held = <List<int>>[];
+
+  void _write(List<int> bytes) {
+    if (_isFlushing) {
+      _held.add(bytes);
+    } else {
+      socket.sink.add(bytes);
+    }
+  }
+
   /// Force flush any buffered outgoing data to the socket.
-  Future<void> flush() async {
-    await socket.flush();
+  Future<void> flush() {
+    if (!_isFlushing) return _flushing = _flushSocket();
+    if (_held.isEmpty) return _flushing;
+    return _flushNext ??= _flushing.then((_) {}, onError: (_) {}).then((_) {
+      _flushNext = null;
+      return flush();
+    });
+  }
+
+  Future<void> _flushSocket() async {
+    _isFlushing = true;
+    try {
+      await socket.flush();
+    } finally {
+      _isFlushing = false;
+      final held = [..._held];
+      _held.clear();
+      if (!isClosed) held.forEach(socket.sink.add);
+    }
   }
 
   /// Subscribes to the underlying socket stream to handle incoming data and status events.
@@ -668,7 +707,7 @@ class SSHTransport {
     final versionString = bufferString.substring(0, index);
     if (!(versionString.startsWith('SSH-2.0-') ||
         versionString.startsWith('SSH-1.99-'))) {
-      socket.sink.add(latin1.encode('Protocol mismatch\r\n'));
+      _write(latin1.encode('Protocol mismatch\r\n'));
       throw SSHHandshakeError('Invalid version: $versionString');
     }
 
@@ -1017,7 +1056,7 @@ class SSHTransport {
   }
 
   void _startHandshake() {
-    socket.sink.add(latin1.encode('$_localVersion\r\n'));
+    _write(latin1.encode('$_localVersion\r\n'));
 
     if (isClient) {
       _sendKexInit();

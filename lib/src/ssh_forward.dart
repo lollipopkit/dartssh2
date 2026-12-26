@@ -56,8 +56,8 @@ class SSHForwardChannel implements SSHSocket {
           return;
         }
 
-        final barrier = event as _SSHForwardFlushBarrier;
-        unawaited(_completeFlushBarrier(barrier.completer));
+        final barrier = event as _SSHForwardBarrier;
+        unawaited(_complete(barrier));
       },
       onError: _channel.sink.addError,
       onDone: _channel.sink.close,
@@ -66,7 +66,10 @@ class SSHForwardChannel implements SSHSocket {
 
   final _sinkController = StreamController<_SSHForwardUploadEvent>();
 
-  late final StreamSink<List<int>> _sink = _SSHForwardSink(_sinkController);
+  late final StreamSink<List<int>> _sink = _SSHForwardSink(
+    _sinkController,
+    () => _passed(flush: false),
+  );
 
   /// Data received from the remote host.
   @override
@@ -93,18 +96,22 @@ class SSHForwardChannel implements SSHSocket {
 
   /// Force flush any buffered outgoing data.
   @override
-  Future<void> flush() async {
-    final barrier = Completer<void>();
-    _sinkController.add(_SSHForwardFlushBarrier(barrier));
-    await barrier.future;
+  Future<void> flush() => _passed(flush: true);
+
+  /// Completes once all written so far has been sent, and with [flush] has left
+  /// the socket too.
+  Future<void> _passed({required bool flush}) async {
+    final barrier = _SSHForwardBarrier(flush: flush);
+    _sinkController.add(barrier);
+    await barrier.completer.future;
   }
 
-  Future<void> _completeFlushBarrier(Completer<void> barrier) async {
+  Future<void> _complete(_SSHForwardBarrier barrier) async {
     try {
-      await _channel.flush();
-      barrier.complete();
+      await (barrier.flush ? _channel.flush() : _channel.sent);
+      barrier.completer.complete();
     } catch (error, stackTrace) {
-      barrier.completeError(error, stackTrace);
+      barrier.completer.completeError(error, stackTrace);
     }
   }
 }
@@ -117,16 +124,24 @@ class _SSHForwardData extends _SSHForwardUploadEvent {
   final List<int> data;
 }
 
-class _SSHForwardFlushBarrier extends _SSHForwardUploadEvent {
-  _SSHForwardFlushBarrier(this.completer);
+class _SSHForwardBarrier extends _SSHForwardUploadEvent {
+  _SSHForwardBarrier({required this.flush});
 
-  final Completer<void> completer;
+  final bool flush;
+
+  final completer = Completer<void>();
 }
 
 class _SSHForwardSink implements StreamSink<List<int>> {
-  _SSHForwardSink(this._controller);
+  _SSHForwardSink(this._controller, this._sent);
+
+  /// How much of a stream is taken before it has gone out.
+  static const _maxAhead = 256 * 1024;
 
   final StreamController<_SSHForwardUploadEvent> _controller;
+
+  /// Completes once all added so far has been sent.
+  final Future<void> Function() _sent;
 
   @override
   void add(List<int> data) {
@@ -140,8 +155,15 @@ class _SSHForwardSink implements StreamSink<List<int>> {
 
   @override
   Future<void> addStream(Stream<List<int>> stream) async {
+    var ahead = 0;
     await for (final data in stream) {
       add(data);
+      ahead += data.length;
+      if (ahead < _maxAhead) continue;
+      ahead = 0;
+      // [stream] is paused meanwhile: a file is not to be read into memory
+      // while a slow uplink takes it.
+      await _sent();
     }
   }
 
