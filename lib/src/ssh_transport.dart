@@ -2045,7 +2045,7 @@ class SSHTransport {
       return;
     }
 
-    if (isClient) {
+    if (isClient && !_socketDone) {
       _sendKexDHInit();
     }
   }
@@ -2229,16 +2229,39 @@ class SSHTransport {
       }
     }
 
-    if (_hostkeyVerified) {
+    if (_hostkeyVerified && !disableHostkeyVerification) {
       // A re-key: the host is the one already verified, or nothing is.
       final verifiedKey = _verifiedHostPublicKey;
-      if (!disableHostkeyVerification &&
-          (verifiedKey == null || !_bytesEqual(verifiedKey, hostPublicKey))) {
+      if (verifiedKey == null || !_bytesEqual(verifiedKey, hostPublicKey)) {
         throw SSHHostkeyMismatch(
           hostkeyType.keyType,
           _hostkeyFingerprint(hostPublicKey),
         );
       }
+    }
+
+    if (_socketDone) {
+      // Peer already closed while computing KEX; do not complete readiness,
+      // send NEWKEYS, or prompt for host key verification. Drain any
+      // already-buffered DISCONNECT first.
+      while (_buffer.isNotEmpty && !isClosed) {
+        final next = _consumePacket();
+        if (next == null || next.isEmpty) break;
+        final nextId = SSHMessage.readMessageId(next);
+        if (nextId == SSH_Message_Disconnect.messageId) {
+          _handleMessageDisconnect(next);
+          return;
+        }
+        if (nextId != SSH_Message_Ignore.messageId &&
+            nextId != SSH_Message_Debug.messageId) {
+          break;
+        }
+      }
+      _finishSocketDone();
+      return;
+    }
+
+    if (_hostkeyVerified) {
       _sendNewKeys();
       _applyLocalKeys();
       if (!_readyDispatched) {
@@ -2262,26 +2285,6 @@ class SSHTransport {
     }
 
     final fingerprint = _hostkeyFingerprint(hostPublicKey);
-
-    if (_socketDone) {
-      // Peer already closed while computing KEX; do not prompt for host key
-      // verification. Drain any already-buffered plaintext DISCONNECT first.
-      while (_buffer.isNotEmpty && !isClosed) {
-        final next = _consumePacket();
-        if (next == null || next.isEmpty) break;
-        final nextId = SSHMessage.readMessageId(next);
-        if (nextId == SSH_Message_Disconnect.messageId) {
-          _handleMessageDisconnect(next);
-          return;
-        }
-        if (nextId != SSH_Message_Ignore.messageId &&
-            nextId != SSH_Message_Debug.messageId) {
-          break;
-        }
-      }
-      _finishSocketDone();
-      return;
-    }
 
     final keyType = hostkeyType.keyType;
     _awaitingHostKeyCheck = true;
@@ -2379,7 +2382,9 @@ class SSHTransport {
       _clearEphemeralKexSecrets();
       return;
     }
-    _sendKexDHGexInit();
+    if (!_socketDone) {
+      _sendKexDHGexInit();
+    }
   }
 
   /// Handles the NEWKEYS message, activating the remote decryption keys and flushing queued packets.

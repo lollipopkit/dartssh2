@@ -781,6 +781,95 @@ void main() {
             'Disconnected by peer (Host key not verifiable, code 9): Abort before NEWKEYS',
       );
     });
+
+    test(
+        'reports handshake closure on trusted-host fast paths when EOF arrives during async KEX reply',
+        () async {
+      final ca = SigningKey.generate();
+      final host = SigningKey.generate();
+      final certBlob = ed25519HostCertificate(
+        host: host,
+        ca: ca,
+        principals: const ['example.com'],
+      );
+      final caKey = ed25519PublicKey(ca);
+
+      for (final useCert in [false, true]) {
+        final server = TestKexServer(
+          hostKeyAlgorithms: useCert
+              ? const ['ssh-ed25519-cert-v01@openssh.com']
+              : const ['ssh-ed25519'],
+        );
+        final hostBlob = useCert ? certBlob : ed25519PublicKey(host);
+        final socket = _FakeSSHSocket();
+        final client = SSHClient(
+          socket,
+          username: 'demo',
+          deferAuthentication: true,
+          disableHostkeyVerification: !useCert,
+          hostCertificateTrust: useCert
+              ? SSHHostCertificateTrust(
+                  authorities: [caKey],
+                  principals: const ['example.com'],
+                )
+              : null,
+        );
+
+        socket.addRawIncoming(
+          Uint8List.fromList([
+            ...latin1.encode('${TestKexServer.version}\r\n'),
+            ..._encodePlainPacket(server.kexInit),
+          ]),
+        );
+
+        await _pumpUntil(() => socket.sentChunks.length >= 3);
+        final sentBeforeReply = socket.sentChunks.length;
+        final clientVersion =
+            latin1.decode(socket.sentChunks[0]).trimRight();
+        final clientKexInit = _decodePlainPacket(socket.sentChunks[1]);
+        final kexInitMsg = SSH_Message_KexECDH_Init.decode(
+          _decodePlainPacket(socket.sentChunks[2]),
+        );
+
+        final serverKex = SSHKexX25519();
+        final hash = SSHKexUtils.computeExchangeHash(
+          digest: SHA256Digest(),
+          clientVersion: clientVersion,
+          serverVersion: TestKexServer.version,
+          clientKexInit: clientKexInit,
+          serverKexInit: server.kexInit,
+          hostKey: hostBlob,
+          clientPublicKey: kexInitMsg.ecdhPublicKey,
+          serverPublicKey: serverKex.publicKey,
+          sharedSecret: serverKex.computeSecret(kexInitMsg.ecdhPublicKey),
+        );
+        final kexReply = SSH_Message_KexECDH_Reply(
+          hostPublicKey: hostBlob,
+          ecdhPublicKey: serverKex.publicKey,
+          signature: SSHEd25519Signature(
+            host.sign(hash).signature.asTypedList,
+          ).encode(),
+        ).encode();
+
+        socket.addRawIncoming(_encodePlainPacket(kexReply));
+        socket.endIncoming();
+
+        await expectLater(
+          client.hostVerified,
+          throwsA(
+            isA<SSHHandshakeError>().having(
+              (e) => e.message,
+              'message',
+              'Connection closed during key exchange (remote: ${TestKexServer.version}, kex: curve25519-sha256)',
+            ),
+          ),
+        );
+        // Must not have sent NEWKEYS after EOF.
+        expect(socket.sentChunks.length, sentBeforeReply);
+
+        client.close();
+      }
+    });
   });
 }
 
