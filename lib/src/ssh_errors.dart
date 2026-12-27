@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:dartssh2/src/algorithm/ssh_hostkey_type.dart';
+import 'package:dartssh2/src/message/base.dart' show SSHDisconnectReason;
 
 /// Interface for all the exceptions thrown by the library.
 abstract class SSHError {}
@@ -34,6 +35,26 @@ class SSHHandshakeError with SSHMessageError implements SSHError {
   final String message;
 
   SSHHandshakeError(this.message);
+}
+
+/// The remote peer sent an `SSH_MSG_DISCONNECT` message (RFC 4253 §11.1).
+class SSHDisconnectError with SSHMessageError implements SSHError {
+  final int reasonCode;
+
+  final String description;
+
+  @override
+  final String message;
+
+  /// Known RFC 4253 §11.1 disconnect reason for [reasonCode], or `null` for
+  /// unrecognized/private codes.
+  SSHDisconnectReason? get reason => SSHDisconnectReason.fromCode(reasonCode);
+
+  SSHDisconnectError({
+    required this.reasonCode,
+    required this.description,
+    required this.message,
+  });
 }
 
 /// Errors that happen when the library fails to authenticate.

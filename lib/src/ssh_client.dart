@@ -985,7 +985,7 @@ class SSHClient {
     printDebug?.call('SSHClient._onTransportClosed');
     if (!_hostVerified.isCompleted) {
       _hostVerified.completeError(
-        error ?? SSHHandshakeError('Connection closed before key exchange'),
+        error ?? SSHHandshakeError(_transport.handshakeClosedReason()),
       );
     }
     _handshakeTimeoutTimer?.cancel();
