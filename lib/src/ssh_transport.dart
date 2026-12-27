@@ -615,10 +615,17 @@ class SSHTransport {
   void _onSocketDone() {
     printDebug?.call('SSHTransport._onSocketDone');
     // A server that turns a connection away says why in such a line
-    // ("Exceeded MaxStartups"), and closes.
-    if (_beforeVersion case final line? when _remoteVersion == null) {
-      closeWithError(SSHHandshakeError('Invalid version: $line'));
-      return;
+    // ("Exceeded MaxStartups"), and closes — sometimes without a trailing LF.
+    if (_remoteVersion == null) {
+      var line = _beforeVersion;
+      if (line == null && _buffer.isNotEmpty) {
+        final trailing = _sanitizeVersionText(latin1.decode(_buffer.data));
+        if (trailing.isNotEmpty) line = trailing;
+      }
+      if (line != null) {
+        closeWithError(SSHHandshakeError('Invalid version: $line'));
+        return;
+      }
     }
     close();
   }
@@ -669,7 +676,9 @@ class SSHTransport {
       }
       if (end == -1) return null;
       final cr = end > 0 && data[end - 1] == 0x0d;
-      final line = latin1.decode(data.sublist(0, cr ? end - 1 : end));
+      final line = latin1.decode(
+        Uint8List.sublistView(data, 0, cr ? end - 1 : end),
+      );
       _buffer.consume(length);
 
       // RFC 4253 section 4.2: a server may send other lines before its
@@ -677,8 +686,34 @@ class SSHTransport {
       if (isServer || line.startsWith('SSH-')) return line;
       printTrace?.call('<- $socket: $line');
       _beforeVersionLength += length;
-      if (line.trim().isNotEmpty) _beforeVersion ??= line;
+      if (_beforeVersion == null) {
+        final sanitized = _sanitizeVersionText(line);
+        if (sanitized.isNotEmpty) _beforeVersion = sanitized;
+      }
     }
+  }
+
+  static String _sanitizeVersionText(String raw, {int maxLength = 256}) {
+    final out = StringBuffer();
+    var pendingSpace = false;
+    for (final rune in raw.runes) {
+      if (rune == 0x09 || rune == 0x0a || rune == 0x0d || rune == 0x20) {
+        if (out.isNotEmpty) pendingSpace = true;
+        continue;
+      }
+      if (rune < 0x20 || rune == 0x7f || (rune >= 0x80 && rune <= 0x9f)) {
+        continue;
+      }
+      if (pendingSpace) {
+        out.write(' ');
+        pendingSpace = false;
+      }
+      out.writeCharCode(rune);
+      if (out.length >= maxLength) {
+        return '${out.toString().substring(0, maxLength)}...';
+      }
+    }
+    return out.toString();
   }
 
   void _processVersionExchange() {
@@ -690,7 +725,9 @@ class SSHTransport {
     if (!(versionString.startsWith('SSH-2.0-') ||
         versionString.startsWith('SSH-1.99-'))) {
       socket.sink.add(latin1.encode('Protocol mismatch\r\n'));
-      throw SSHHandshakeError('Invalid version: $versionString');
+      throw SSHHandshakeError(
+        'Invalid version: ${_sanitizeVersionText(versionString)}',
+      );
     }
 
     printTrace?.call('<- $socket: $versionString');

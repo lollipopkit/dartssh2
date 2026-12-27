@@ -83,6 +83,28 @@ void main() {
       await refused;
     });
 
+    test('says what a server said without a trailing newline before closing',
+        () async {
+      final socket = _FakeSSHSocket();
+      final client = SSHClient(socket, username: 'demo');
+      final refused = expectLater(
+        client.authenticated,
+        throwsA(
+          predicate((error) {
+            if (error is! SSHAuthAbortError) return false;
+            final reason = error.reason;
+            return reason is SSHHandshakeError &&
+                reason.message.contains('Exceeded MaxStartups') &&
+                !reason.message.contains('\x1b');
+          }),
+        ),
+      );
+      socket.addIncoming('\x1b[31mExceeded MaxStartups');
+      await Future<void>.delayed(Duration.zero);
+      socket.endIncoming();
+      await refused;
+    });
+
     test('gives up on a server that never comes to its version', () async {
       final socket = _FakeSSHSocket();
       final client = SSHClient(socket, username: 'demo');
