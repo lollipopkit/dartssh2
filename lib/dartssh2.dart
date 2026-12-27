@@ -3,6 +3,7 @@ export 'src/ssh_agent.dart' hide SSHAgentFrames;
 export 'src/ssh_agent_client.dart';
 export 'src/ssh_client.dart' hide SSHClientTesting;
 export 'src/ssh_errors.dart';
+export 'src/message/base.dart' show SSHDisconnectReason, SSHDisconnectReasonX;
 export 'src/ssh_forward.dart';
 export 'src/ssh_key_pair.dart';
 // `SSHKeyPair.toPublicKey()` returns one, so this is already part of the

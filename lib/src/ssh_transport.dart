@@ -180,6 +180,15 @@ class SSHTransport {
   /// Tracks whether new socket data was received since packet processing started.
   var _hasNewData = false;
 
+  /// True once the socket stream delivered `onDone` while async packet
+  /// processing was still draining buffered packets (e.g. a DISCONNECT that
+  /// arrived with TCP FIN while KEX key generation was running).
+  var _socketDone = false;
+
+  /// True while awaiting an external host-key verification callback so a peer
+  /// EOF is not delayed behind a user prompt.
+  var _awaitingHostKeyCheck = false;
+
   /// Identification string sent by us without trailing \r\n. For example,
   /// "SSH-2.0-DartSSH_2.0".
   String get _localVersion => 'SSH-2.0-$version';
@@ -674,6 +683,16 @@ class SSHTransport {
 
   void _onSocketDone() {
     printDebug?.call('SSHTransport._onSocketDone');
+    if (isClosed) return;
+    if (_isProcessingData && !_awaitingHostKeyCheck) {
+      _socketDone = true;
+      return;
+    }
+    _finishSocketDone();
+  }
+
+  void _finishSocketDone() {
+    if (isClosed) return;
     // A server that turns a connection away says why in such a line
     // ("Exceeded MaxStartups"), and closes — sometimes without a trailing LF.
     if (_remoteVersion == null) {
@@ -710,7 +729,11 @@ class SSHTransport {
       if (_buffer.isNotEmpty && !isClosed) {
         if (_hasNewData || _buffer.length < lengthBefore) {
           _scheduleProcessData();
+          return;
         }
+      }
+      if (_socketDone && !isClosed) {
+        _finishSocketDone();
       }
     });
   }
@@ -753,6 +776,20 @@ class SSHTransport {
     }
   }
 
+  static bool _isUnsafeControlRune(int rune) {
+    if (rune < 0x20 || rune == 0x7f || (rune >= 0x80 && rune <= 0x9f)) {
+      return true;
+    }
+    // Unicode line/paragraph separators and BiDi override/isolate controls.
+    return rune == 0x061c ||
+        rune == 0x200e ||
+        rune == 0x200f ||
+        rune == 0x2028 ||
+        rune == 0x2029 ||
+        (rune >= 0x202a && rune <= 0x202e) ||
+        (rune >= 0x2066 && rune <= 0x2069);
+  }
+
   static String _sanitizeVersionText(String raw, {int maxLength = 256}) {
     final out = StringBuffer();
     var pendingSpace = false;
@@ -761,17 +798,18 @@ class SSHTransport {
         if (out.isNotEmpty) pendingSpace = true;
         continue;
       }
-      if (rune < 0x20 || rune == 0x7f || (rune >= 0x80 && rune <= 0x9f)) {
+      if (_isUnsafeControlRune(rune)) {
         continue;
+      }
+      final units = (pendingSpace ? 1 : 0) + (rune > 0xffff ? 2 : 1);
+      if (out.length + units > maxLength) {
+        return '${out.toString()}...';
       }
       if (pendingSpace) {
         out.write(' ');
         pendingSpace = false;
       }
       out.writeCharCode(rune);
-      if (out.length >= maxLength) {
-        return '${out.toString().substring(0, maxLength)}...';
-      }
     }
     return out.toString();
   }
@@ -794,12 +832,32 @@ class SSHTransport {
     printDebug?.call('SSHTransport._remoteVersion = "$versionString"');
     _remoteVersion = versionString;
 
-    if (isServer) {
-      _sendKexInit();
-    }
+    // Wait until the peer's version banner is received before sending KEXINIT
+    // (matching OpenSSH handshake ordering and avoiding early-talker /
+    // banner-pipelining disconnects on strict gateways and proxies).
+    _sendKexInit();
 
     // There maybe more data in the buffer, so it will be consumed by the
     // asynchronous packet processing queue.
+  }
+
+  /// Describes where the transport was when the peer closed it before the
+  /// initial handshake completed.
+  @internal
+  String handshakeClosedReason() {
+    if (_initialNewKeysDone) {
+      return 'Connection closed';
+    }
+    final remote = _remoteVersion;
+    if (remote == null) {
+      return 'Connection closed before version exchange';
+    }
+    final safeRemote = _sanitizeVersionText(remote);
+    final kex = _kexType;
+    if (kex == null) {
+      return 'Connection closed before key exchange (remote: $safeRemote)';
+    }
+    return 'Connection closed during key exchange (remote: $safeRemote, kex: ${kex.name})';
   }
 
   /// Process one or more SSH packets queued in [_buffer].
@@ -1136,10 +1194,6 @@ class SSHTransport {
 
   void _startHandshake() {
     _write(latin1.encode('$_localVersion\r\n'));
-
-    if (isClient) {
-      _sendKexInit();
-    }
   }
 
   /// Builds `length(4) || padding_length(1) || payload || padding` for
@@ -1757,6 +1811,8 @@ class SSHTransport {
     }
 
     switch (messageId) {
+      case SSH_Message_Disconnect.messageId:
+        return _handleMessageDisconnect(message);
       case SSH_Message_KexInit.messageId:
         return _handleMessageKexInit(message);
       case SSH_Message_KexDH_Reply.messageId:
@@ -1766,6 +1822,45 @@ class SSHTransport {
         return _handleMessageNewKeys(message);
       default:
         onPacket?.call(message);
+    }
+  }
+
+  void _handleMessageDisconnect(Uint8List payload) {
+    final SSH_Message_Disconnect message;
+    try {
+      message = SSH_Message_Disconnect.decode(payload);
+    } catch (e) {
+      closeWithError(SSHPacketError('Malformed SSH_MSG_DISCONNECT: $e'));
+      return;
+    }
+    printTrace?.call('<- $socket: $message');
+
+    final reason = SSHDisconnectReason.fromCode(message.reasonCode);
+    final desc = _sanitizeVersionText(message.description);
+    final reasonLabel = reason?.description;
+    final detail = switch ((reasonLabel, desc.isEmpty)) {
+      (final label?, true) =>
+        'Disconnected by peer ($label, code ${message.reasonCode})',
+      (final label?, false)
+          when label.toLowerCase() == desc.toLowerCase() =>
+        'Disconnected by peer (code ${message.reasonCode}): $desc',
+      (final label?, false) =>
+        'Disconnected by peer ($label, code ${message.reasonCode}): $desc',
+      (null, true) => 'Disconnected by peer (code ${message.reasonCode})',
+      (null, false) =>
+        'Disconnected by peer (code ${message.reasonCode}): $desc',
+    };
+
+    if (!_readyDispatched || !_initialNewKeysDone) {
+      closeWithError(SSHHandshakeError(detail));
+    } else {
+      closeWithError(
+        SSHDisconnectError(
+          reasonCode: message.reasonCode,
+          description: desc,
+          message: detail,
+        ),
+      );
     }
   }
 
@@ -1838,13 +1933,15 @@ class SSHTransport {
     printTrace?.call('<- $socket: $message');
     _remoteKexInit = payload;
 
+    final offeredKex = _offeredKex ?? _supportedKexAlgorithms;
+    final offeredHostkey = _offeredHostkey ?? _supportedHostkeyAlgorithms;
     _kexType = SSHKexUtils.selectAlgorithm(
-      localAlgorithms: _offeredKex!,
+      localAlgorithms: offeredKex,
       remoteAlgorithms: message.kexAlgorithms,
       isServer: isServer,
     );
     _hostkeyType = SSHKexUtils.selectAlgorithm(
-      localAlgorithms: _offeredHostkey!,
+      localAlgorithms: offeredHostkey,
       remoteAlgorithms: message.serverHostKeyAlgorithms,
       isServer: isServer,
     );
@@ -2039,6 +2136,11 @@ class SSHTransport {
       throw UnimplementedError('$kex');
     }
 
+    if (isClosed) {
+      sharedSecretBytes?.fillRange(0, sharedSecretBytes.length, 0);
+      return;
+    }
+
     final hostkeyType = _hostkeyType!;
     var hostPublicKey = hostkey;
     var certified = false;
@@ -2161,8 +2263,34 @@ class SSHTransport {
 
     final fingerprint = _hostkeyFingerprint(hostPublicKey);
 
+    if (_socketDone) {
+      // Peer already closed while computing KEX; do not prompt for host key
+      // verification. Drain any already-buffered plaintext DISCONNECT first.
+      while (_buffer.isNotEmpty && !isClosed) {
+        final next = _consumePacket();
+        if (next == null || next.isEmpty) break;
+        final nextId = SSHMessage.readMessageId(next);
+        if (nextId == SSH_Message_Disconnect.messageId) {
+          _handleMessageDisconnect(next);
+          return;
+        }
+        if (nextId != SSH_Message_Ignore.messageId &&
+            nextId != SSH_Message_Debug.messageId) {
+          break;
+        }
+      }
+      _finishSocketDone();
+      return;
+    }
+
     final keyType = hostkeyType.keyType;
-    final verdict = await _checkHostKey(keyType, fingerprint);
+    _awaitingHostKeyCheck = true;
+    final SSHHostkeyVerdict verdict;
+    try {
+      verdict = await _checkHostKey(keyType, fingerprint);
+    } finally {
+      _awaitingHostKeyCheck = false;
+    }
     if (isClosed) return;
     switch (verdict) {
       case SSHHostkeyVerdict.accept:
@@ -2247,6 +2375,10 @@ class SSHTransport {
 
     _kex =
         await SSHKexDH.createAsync(p: message.p, g: message.g, secretBits: 256);
+    if (isClosed) {
+      _clearEphemeralKexSecrets();
+      return;
+    }
     _sendKexDHGexInit();
   }
 
@@ -2321,7 +2453,7 @@ class SSHTransport {
   /// by client code to refresh session keys when needed.
   void rekey() {
     printDebug?.call('SSHTransport.rekey');
-    if (_kexInProgress) {
+    if (isClosed || !_initialNewKeysDone || _kexInProgress) {
       printDebug
           ?.call('Key exchange already in progress, ignoring rekey request');
       return;

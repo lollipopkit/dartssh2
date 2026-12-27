@@ -41,7 +41,7 @@ void main() {
       sshCryptoBackend = backend;
       final out = _CaptureSSHSocket();
       final tx = keyed(out, local: true);
-      for (final n in [1, 2, 3]) {
+      for (final n in [2, 3, 4]) {
         tx.sendPacket(Uint8List.fromList([n, n]));
       }
       // Made once, where the key was derived; every packet sealed through it.
@@ -62,7 +62,7 @@ void main() {
         ..remoteAeadFixedNonce = tx.localIV;
       // After the identification line: the first of the three packets.
       inbound.addIncomingBytes(out.packets[out.packets.length - 3]);
-      expect(await received.future.timeout(const Duration(seconds: 2)), [1, 1]);
+      expect(await received.future.timeout(const Duration(seconds: 2)), [2, 2]);
       tx.close();
       rx.close();
     });

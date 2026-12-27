@@ -24,8 +24,8 @@ class SSH_Message_Disconnect extends SSHMessage {
     final reader = SSHMessageReader(bytes);
     reader.skip(1);
     final reasonCode = reader.readUint32();
-    final description = reader.readText();
-    final language = reader.readUtf8();
+    final description = reader.isDone ? '' : reader.readText();
+    final language = reader.isDone ? '' : reader.readUtf8(allowMalformed: true);
     return SSH_Message_Disconnect(
       reasonCode: reasonCode,
       description: description,
@@ -64,7 +64,12 @@ enum SSHDisconnectReason {
   tooManyConnections,
   authCancelledByUser,
   noMoreAuthMethodsAvailable,
-  illegalUserName,
+  illegalUserName;
+
+  static SSHDisconnectReason? fromCode(int code) {
+    if (code < 1 || code > values.length) return null;
+    return values[code - 1];
+  }
 }
 
 extension SSHDisconnectReasonX on SSHDisconnectReason {
