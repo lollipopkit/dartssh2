@@ -369,6 +369,8 @@ class SftpClient {
 
   Future<SftpResponsePacket> _sendRequest(SftpRequestPacket request) async {
     await handshake;
+    // Nothing answers any more, and nothing would end the wait for it.
+    if (_done.isCompleted) throw SftpError('Stream closed');
     final reply = _waitReply(request.requestId);
     _sendPacket(request);
     return await reply;
@@ -679,7 +681,7 @@ class SftpFile {
     SftpStatusError.check(reply);
   }
 
-  /// Reads at most [count] bytes from the file starting at [offset]. If
+  /// Reads at most [length] bytes from the file starting at [offset]. If
   /// [length] is null, reads until end of file.  Returns a [Stream] of chunks.
   /// [onProgress] is called with the total number of bytes already read.
   /// Use [readBytes] if you want a single Uint8List.
@@ -709,6 +711,11 @@ class SftpFile {
 
       if (fileSize == null) {
         throw SftpError('Can not get file size');
+      }
+
+      if (_isUnsized(fileStat)) {
+        yield* _readToEnd(offset, onProgress, chunkSize);
+        return;
       }
 
       length = fileSize - offset;
@@ -836,6 +843,29 @@ class SftpFile {
     }
   }
 
+  /// Whether [attrs] give no size of a file that may have content: those the
+  /// kernel makes as they are read (`/proc`) say 0.
+  static bool _isUnsized(SftpFileAttrs attrs) => attrs.size == 0 && attrs.isFile;
+
+  /// Reads from [offset] on until the server says that the file ends.
+  Stream<Uint8List> _readToEnd(
+    int offset,
+    void Function(int bytesRead)? onProgress,
+    int chunkSize,
+  ) async* {
+    var total = 0;
+    while (true) {
+      final chunk = await _readChunk(chunkSize, offset + total);
+      if (chunk == null) return;
+      if (chunk.isEmpty) {
+        throw SftpError('Unexpected empty data chunk before EOF');
+      }
+      yield chunk;
+      total += chunk.length;
+      onProgress?.call(total);
+    }
+  }
+
   /// Downloads this file into [destination].
   ///
   /// Returns the total number of bytes written.
@@ -880,6 +910,9 @@ class SftpFile {
   /// [destination] at the same offset, allowing pipelined reads to make
   /// progress even when later offsets complete before earlier ones.
   ///
+  /// Without [length] it goes to the end of the file, which may be before the
+  /// size it says it has; with one, a file that ends before it is an error.
+  ///
   /// Returns the total number of bytes written.
   Future<int> downloadToRandomAccess(
     RandomAccessFile destination, {
@@ -901,10 +934,22 @@ class SftpFile {
       );
     }
 
+    // The size of a file is what it says it has; one of `/sys` says more.
+    final exact = length != null;
     if (length == null) {
-      final fileSize = (await stat()).size;
+      final fileStat = await stat();
+      final fileSize = fileStat.size;
       if (fileSize == null) {
         throw SftpError('Can not get file size');
+      }
+      if (_isUnsized(fileStat)) {
+        var at = offset;
+        await for (final chunk in _readToEnd(offset, onProgress, chunkSize)) {
+          await destination.setPosition(at);
+          await destination.writeFrom(chunk);
+          at += chunk.length;
+        }
+        return at - offset;
       }
       length = fileSize - offset;
     }
@@ -914,7 +959,8 @@ class SftpFile {
       throw SftpError('Length must be positive: $length');
     }
 
-    final endOffset = offset + length;
+    // Brought down to where the server says that the file ends.
+    var endOffset = offset + length;
     final completionQueue = Queue<(int startOffset, Uint8List? chunk)>();
     var reservedOffset = offset;
     var bytesWritten = 0;
@@ -989,7 +1035,7 @@ class SftpFile {
 
     scheduleReads();
 
-    while (bytesWritten < length) {
+    while (bytesWritten < endOffset - offset) {
       if (pendingError != null) {
         Error.throwWithStackTrace(pendingError!, pendingStackTrace!);
       }
@@ -1001,12 +1047,20 @@ class SftpFile {
       }
 
       final (startOffset, chunk) = completionQueue.removeFirst();
-      if (chunk == null) break;
+      if (chunk == null) {
+        if (exact) break;
+        // What is before it may still be on its way.
+        endOffset = min(endOffset, startOffset);
+        continue;
+      }
       if (chunk.isEmpty) {
         throw SftpError('Unexpected empty data chunk before EOF');
       }
 
-      final remaining = length - (startOffset - offset);
+      // Added since the server said that the file ends before it.
+      if (startOffset >= endOffset) continue;
+
+      final remaining = endOffset - startOffset;
       final outputChunk = chunk.length <= remaining
           ? chunk
           : Uint8List.sublistView(chunk, 0, remaining);
@@ -1018,9 +1072,10 @@ class SftpFile {
       scheduleReads();
     }
 
-    if (bytesWritten != length) {
+    final expected = exact ? length : endOffset - offset;
+    if (bytesWritten != expected) {
       throw SftpError(
-        'Incomplete download: received $bytesWritten of $length bytes',
+        'Incomplete download: received $bytesWritten of $expected bytes',
       );
     }
 

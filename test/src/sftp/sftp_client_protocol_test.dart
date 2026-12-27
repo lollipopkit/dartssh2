@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:dartssh2/src/sftp/sftp_client.dart';
@@ -585,6 +586,67 @@ void main() {
         if (await outputFile.exists()) {
           await outputFile.delete();
         }
+        harness.dispose();
+      }
+    });
+
+    group('a file whose size is not its length', () {
+      // What `/proc` and `/sys` say, and a file cut short meanwhile.
+      for (final (name, size, content) in [
+        ('says 0', 0, 'MemTotal: 16 kB'),
+        ('says a page', 4096, '52:54:00:12:34:56'),
+        ('is empty', 0, ''),
+      ]) {
+        test('$name: read and downloaded to its end', () async {
+          final harness = _SftpHarness();
+          final outputFile = _tempOutputFile('unsized_${name.hashCode}');
+          try {
+            harness.serve(size: size, content: content);
+            await harness.client.handshake;
+            final file = await harness.client.open('/proc/x');
+            expect(String.fromCharCodes(await file.readBytes()), content);
+
+            final output = await outputFile.open(mode: FileMode.write);
+            final written = await file.downloadToRandomAccess(
+              output,
+              chunkSize: 4,
+              maxPendingRequests: 8,
+            );
+            await output.close();
+            expect(written, content.length);
+            expect(await outputFile.readAsString(), content);
+
+            // One that was asked for a length is held to it.
+            expect(
+              file.downloadToRandomAccess(_NullFile(), length: 5000),
+              throwsA(isA<SftpError>()),
+            );
+          } finally {
+            if (await outputFile.exists()) await outputFile.delete();
+            harness.dispose();
+          }
+        });
+      }
+    });
+
+    test('a request on a session that has ended fails', () async {
+      final harness = _SftpHarness();
+      try {
+        harness.serve(size: 4, content: 'abcd');
+        await harness.client.handshake;
+        final file = await harness.client.open('/tmp/file');
+        harness.closeRemote();
+        await pumpEventQueue();
+        final soon = const Duration(seconds: 1);
+        await expectLater(
+          file.close().timeout(soon),
+          throwsA(isA<SftpError>()),
+        );
+        await expectLater(
+          harness.client.stat('/tmp/file').timeout(soon),
+          throwsA(isA<SftpError>()),
+        );
+      } finally {
         harness.dispose();
       }
     });
@@ -1182,6 +1244,44 @@ class _SftpHarness {
     _outgoing.add(payload);
   }
 
+  /// Answers as a server with one regular file of [content] that says it has
+  /// [size] bytes.
+  void serve({required int size, required String content}) {
+    final bytes = Uint8List.fromList(content.codeUnits);
+    sendResponsePacket(SftpVersionPacket(3));
+    _outboundResponder = (payload) => switch (payload.first) {
+          SftpOpenPacket.packetType => SftpHandlePacket(
+              SftpOpenPacket.decode(payload).requestId,
+              Uint8List.fromList([1]),
+            ),
+          SftpFStatPacket.packetType => SftpAttrsPacket(
+              SftpFStatPacket.decode(payload).requestId,
+              SftpFileAttrs(
+                size: size,
+                mode: const SftpFileMode.value(1 << 15),
+              ),
+            ),
+          SftpReadPacket.packetType => _read(payload, bytes),
+          _ => null,
+        };
+  }
+
+  SftpPacket _read(Uint8List payload, Uint8List bytes) {
+    final read = SftpReadPacket.decode(payload);
+    if (read.offset >= bytes.length) {
+      return SftpStatusPacket(
+        requestId: read.requestId,
+        code: SftpStatusCode.eof,
+        message: 'eof',
+      );
+    }
+    final end = min(read.offset + read.length, bytes.length);
+    return SftpDataPacket(
+      read.requestId,
+      Uint8List.sublistView(bytes, read.offset, end),
+    );
+  }
+
   Stream<Uint8List> get outgoingPackets => _outgoing.stream;
 
   Future<Uint8List> nextOutgoingPacket() => _outgoing.stream.first;
@@ -1230,4 +1330,21 @@ class _SftpHarness {
     _controller.destroy();
     _outgoing.close();
   }
+}
+
+/// Takes what is written, and keeps none of it.
+class _NullFile implements RandomAccessFile {
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+
+  @override
+  Future<RandomAccessFile> setPosition(int position) async => this;
+
+  @override
+  Future<RandomAccessFile> writeFrom(
+    List<int> buffer, [
+    int start = 0,
+    int? end,
+  ]) async =>
+      this;
 }
