@@ -189,6 +189,14 @@ class SSHTransport {
   /// This is kept to compute [_exchangeHash]
   String? _remoteVersion;
 
+  /// How much the server may send up to and including its version.
+  static const _maxVersionExchange = 10240;
+
+  /// The first line that came before the version and says something, and the
+  /// length of all of them.
+  String? _beforeVersion;
+  int _beforeVersionLength = 0;
+
   /// Payload of the [SSH_Message_KexInit] sent by us. Kept to compute the
   /// exchange hash.
   late Uint8List _localKexInit;
@@ -606,6 +614,19 @@ class SSHTransport {
 
   void _onSocketDone() {
     printDebug?.call('SSHTransport._onSocketDone');
+    // A server that turns a connection away says why in such a line
+    // ("Exceeded MaxStartups"), and closes — sometimes without a trailing LF.
+    if (_remoteVersion == null) {
+      var line = _beforeVersion;
+      if (line == null && _buffer.isNotEmpty) {
+        final trailing = _sanitizeVersionText(latin1.decode(_buffer.data));
+        if (trailing.isNotEmpty) line = trailing;
+      }
+      if (line != null) {
+        closeWithError(SSHHandshakeError('Invalid version: $line'));
+        return;
+      }
+    }
     close();
   }
 
@@ -643,33 +664,70 @@ class SSHTransport {
     }
   }
 
+  /// The peer's version line, out of [_buffer], once it is there whole.
+  String? _takeVersion() {
+    while (true) {
+      final data = _buffer.data;
+      // LF alone ends a line as well (observed on Synology DS120j 2021).
+      final end = data.indexOf(0x0a);
+      final length = end == -1 ? data.length : end + 1;
+      if (_beforeVersionLength + length > _maxVersionExchange) {
+        throw SSHHandshakeError('Version exchange too long');
+      }
+      if (end == -1) return null;
+      final cr = end > 0 && data[end - 1] == 0x0d;
+      final line = latin1.decode(
+        Uint8List.sublistView(data, 0, cr ? end - 1 : end),
+      );
+      _buffer.consume(length);
+
+      // RFC 4253 section 4.2: a server may send other lines before its
+      // version. A client may not.
+      if (isServer || line.startsWith('SSH-')) return line;
+      printTrace?.call('<- $socket: $line');
+      _beforeVersionLength += length;
+      if (_beforeVersion == null) {
+        final sanitized = _sanitizeVersionText(line);
+        if (sanitized.isNotEmpty) _beforeVersion = sanitized;
+      }
+    }
+  }
+
+  static String _sanitizeVersionText(String raw, {int maxLength = 256}) {
+    final out = StringBuffer();
+    var pendingSpace = false;
+    for (final rune in raw.runes) {
+      if (rune == 0x09 || rune == 0x0a || rune == 0x0d || rune == 0x20) {
+        if (out.isNotEmpty) pendingSpace = true;
+        continue;
+      }
+      if (rune < 0x20 || rune == 0x7f || (rune >= 0x80 && rune <= 0x9f)) {
+        continue;
+      }
+      if (pendingSpace) {
+        out.write(' ');
+        pendingSpace = false;
+      }
+      out.writeCharCode(rune);
+      if (out.length >= maxLength) {
+        return '${out.toString().substring(0, maxLength)}...';
+      }
+    }
+    return out.toString();
+  }
+
   void _processVersionExchange() {
     printDebug?.call('SSHTransport._processVersionExchange');
 
-    if (_buffer.length > 10240) {
-      throw SSHHandshakeError('Version exchange too long');
-    }
+    final versionString = _takeVersion();
+    if (versionString == null) return;
 
-    final bufferString = latin1.decode(_buffer.data);
-
-    // Find the standard \r\n suffix
-    var index = bufferString.indexOf('\r\n');
-    if (index == -1) {
-      // In the (rare) case SSH-2 version string is terminated by \n only (observed on Synology DS120j 2021)
-      index = bufferString.indexOf('\n');
-      if (index == -1) {
-        return;
-      }
-      _buffer.consume(index + 1);
-    } else {
-      _buffer.consume(index + 2);
-    }
-
-    final versionString = bufferString.substring(0, index);
     if (!(versionString.startsWith('SSH-2.0-') ||
         versionString.startsWith('SSH-1.99-'))) {
       socket.sink.add(latin1.encode('Protocol mismatch\r\n'));
-      throw SSHHandshakeError('Invalid version: $versionString');
+      throw SSHHandshakeError(
+        'Invalid version: ${_sanitizeVersionText(versionString)}',
+      );
     }
 
     printTrace?.call('<- $socket: $versionString');
