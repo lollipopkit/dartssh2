@@ -54,14 +54,16 @@ class ChunkBuffer {
       return;
     }
 
-    // Not enough trailing room: grow (and, as a side effect, compact away
-    // already-consumed bytes) into a freshly allocated array. The old
-    // array is left untouched, so anything previously handed out via
-    // [view]/[consumeView] remains valid.
+    // Not enough trailing room: allocate a fresh backing array sized from
+    // `needed` (leaving at least half free for amortised O(1) appends while
+    // keeping peak memory bounded when unread bytes prevent full draining).
+    // The old array is left untouched so views previously handed out remain
+    // valid.
     final liveLength = length;
     final needed = liveLength + chunk.length;
-    var newCapacity = _storage.isEmpty ? _minCapacity : _storage.length * 2;
-    while (newCapacity < needed) {
+    var newCapacity = _minCapacity;
+    final target = needed * 2;
+    while (newCapacity < target) {
       newCapacity *= 2;
     }
 

@@ -141,13 +141,18 @@ void main() {
         final buffer = ChunkBuffer();
         buffer.add(Uint8List.fromList([1, 2, 3, 4]));
 
+        // Retain a view of the exact same byte range before consuming.
+        final backingView = buffer.view(0, 2);
         final copy = buffer.consume(2);
         expect(copy, [1, 2]);
 
-        // Mutate the copy: the still-buffered remainder must be
-        // unaffected, proving consume() did not hand out an alias of the
-        // backing storage.
+        // Mutate the retained backing view: copy must stay independent.
+        backingView[0] = 88;
+        expect(copy, [1, 2]);
+
+        // Mutate the copy: the retained view and remainder must be unaffected.
         copy[0] = 99;
+        expect(backingView[0], 88);
         expect(buffer.data, [3, 4]);
 
         // And the converse: mutate what remains in the buffer, the
@@ -223,6 +228,34 @@ void main() {
       // buffer resets its backing array to a zero-length one rather than
       // holding onto whatever it last grew to.
       expect(buffer.length, 0);
+      expect(buffer.data.buffer.lengthInBytes, 0);
+    });
+
+    test('steady-state unaligned streaming keeps backing capacity bounded', () {
+      // Mirrors SFTP downloads where 32 KiB channel chunks and 32781-byte
+      // SSH_FXP_DATA frames never align, so the buffer never drains to empty.
+      final buffer = ChunkBuffer();
+      final chunk = Uint8List(32768);
+      var peakCapacity = 0;
+
+      for (var i = 0; i < 300; i++) {
+        buffer.add(chunk);
+        while (buffer.length >= 32781) {
+          buffer.skip(32781);
+        }
+        if (buffer.isNotEmpty &&
+            buffer.data.buffer.lengthInBytes > peakCapacity) {
+          peakCapacity = buffer.data.buffer.lengthInBytes;
+        }
+      }
+
+      expect(buffer.isNotEmpty, isTrue);
+      expect(peakCapacity, lessThanOrEqualTo(256 * 1024));
+    });
+
+    test('view() rejects start beyond buffered length', () {
+      final buffer = ChunkBuffer()..add(Uint8List.fromList([1, 2, 3]));
+      expect(() => buffer.view(4, 0), throwsRangeError);
     });
 
     test('large append-heavy workload reassembles correctly', () {

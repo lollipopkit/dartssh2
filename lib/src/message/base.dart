@@ -66,7 +66,7 @@ class SSHMessageReader {
 
   /// Throws [SSHPacketError] unless [length] more bytes are available.
   void _require(int length) {
-    if (length < 0 || _offset + length > data.length) {
+    if (length < 0 || length > data.length - _offset) {
       throw SSHPacketError(
         'Malformed packet: tried to read $length bytes at offset $_offset '
         'of a ${data.length} byte message',

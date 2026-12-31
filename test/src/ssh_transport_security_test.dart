@@ -10,6 +10,7 @@ import 'package:dartssh2/src/message/base.dart';
 import 'package:dartssh2/src/ssh_packet.dart';
 import 'package:dartssh2/src/ssh_transport.dart';
 import 'package:dartssh2/src/utils/chacha20_poly1305.dart';
+import 'package:dartssh2/src/utils/cipher_ext.dart';
 import 'package:test/test.dart';
 
 Uint8List _decodePlainPacket(Uint8List packet) {
@@ -437,7 +438,8 @@ void main() {
       expect(unimpl.sequenceNumber, 99);
     });
 
-    test('resets remote packet sequence number after NEWKEYS under strict KEX',
+    test(
+        'resets sequence numbers after every NEWKEYS under strict KEX (initial and rekey)',
         () async {
       final socket = _CaptureSocket();
       final transport = SSHTransport(socket)
@@ -446,21 +448,182 @@ void main() {
         ..sharedSecret = BigInt.from(42)
         ..exchangeHash = Uint8List.fromList(List.filled(32, 3))
         ..sessionId = Uint8List.fromList(List.filled(32, 4))
+        ..clientCipherType = SSHCipherType.aes128ctr
+        ..clientMacType = SSHMacType.hmacSha256
         ..serverCipherType = SSHCipherType.aes128ctr
         ..serverMacType = SSHMacType.hmacSha256
         ..setStrictKex(true)
-        ..nextKexMessage = SSH_Message_NewKeys.messageId
-        ..remotePacketSN.value = 5;
+        ..localPacketSN.value = 3
+        ..remotePacketSN.value = 5
+        ..nextKexMessage = SSH_Message_NewKeys.messageId;
       addTearDown(transport.close);
 
-      socket.feed(
-        SSHPacket.pack(SSH_Message_NewKeys().encode(),
-            align: SSHPacket.minAlign),
-      );
-      await Future<void>.delayed(const Duration(milliseconds: 20));
+      // Initial outgoing NEWKEYS resets localPacketSN to 0.
+      transport.sendNewKeys();
+      expect(transport.localPacketSN.value, 0);
+      transport.applyLocalKeys();
 
+      // Initial incoming NEWKEYS resets remotePacketSN to 0.
+      socket.feed(
+        SSHPacket.pack(
+          SSH_Message_NewKeys().encode(),
+          align: SSHPacket.minAlign,
+        ),
+      );
+      while (transport.isFirstKex && !transport.isClosed) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(transport.isClosed, isFalse);
       expect(transport.remotePacketSN.value, 0);
-      expect(transport.isFirstKex, isFalse);
+
+      // Subsequent rekey NEWKEYS ALSO resets sequence numbers under OpenSSH PROTOCOL §1.9.
+      transport
+        ..sharedSecret = BigInt.from(43)
+        ..localPacketSN.value = 17
+        ..remotePacketSN.value = 23
+        ..kexInProgress = true
+        ..nextKexMessage = SSH_Message_NewKeys.messageId;
+      transport.sendNewKeys();
+      expect(transport.localPacketSN.value, 0);
+
+      // Drive rekey NEWKEYS through _processPackets via an encrypted packet
+      // using the active aes128-ctr + hmac-sha2-256 keys.
+      final peerSocket = _CaptureSocket();
+      final peer = SSHTransport(peerSocket, isServer: true)
+        ..receivedVersion('SSH-2.0-OpenSSH_9.9')
+        ..kexType = SSHKexType.x25519Rfc
+        ..sharedSecret = BigInt.from(42)
+        ..exchangeHash = Uint8List.fromList(List.filled(32, 3))
+        ..sessionId = Uint8List.fromList(List.filled(32, 4))
+        ..clientCipherType = SSHCipherType.aes128ctr
+        ..clientMacType = SSHMacType.hmacSha256
+        ..serverCipherType = SSHCipherType.aes128ctr
+        ..serverMacType = SSHMacType.hmacSha256
+        ..applyLocalKeys()
+        ..localPacketSN.value = 23
+        ..kexInProgress = false;
+      addTearDown(peer.close);
+
+      peer.sendPacket(SSH_Message_NewKeys().encode());
+      socket.feed(peerSocket.packets.last);
+      while (transport.kexInProgress && !transport.isClosed) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(transport.isClosed, isFalse);
+      expect(transport.remotePacketSN.value, 0);
+    });
+
+    test('rejects EXT_INFO and application messages during strict initial KEX',
+        () async {
+      for (final payload in [
+        Uint8List.fromList([7, 0, 0, 0, 0]),
+        Uint8List.fromList([50, 1, 2]),
+        Uint8List.fromList([94, 0, 0, 0, 1]),
+      ]) {
+        final transport = SSHTransport(_CaptureSocket())
+          ..receivedVersion('SSH-2.0-OpenSSH_9.9')
+          ..setStrictKex(true)
+          ..isFirstKex = true
+          ..kexInProgress = true;
+        addTearDown(transport.close);
+
+        await expectLater(
+          transport.handleMessage(payload),
+          throwsA(
+            isA<SSHHandshakeError>().having(
+              (e) => e.message,
+              'message',
+              contains('Strict key exchange violation'),
+            ),
+          ),
+        );
+      }
+    });
+
+    test('sanitizes control characters in incoming SSH_MSG_DEBUG logs',
+        () async {
+      final logs = <String>[];
+      final transport = SSHTransport(
+        _CaptureSocket(),
+        printDebug: (msg) {
+          if (msg != null) logs.add(msg);
+        },
+      )
+        ..receivedVersion('SSH-2.0-OpenSSH_9.9')
+        ..isFirstKex = false
+        ..kexInProgress = false;
+      addTearDown(transport.close);
+
+      await transport.handleMessage(
+        SSH_Message_Debug(
+          alwaysDisplay: false,
+          message: Uint8List.fromList(utf8.encode('\x1b[31mhello\r\nworld')),
+          language: Uint8List(0),
+        ).encode(),
+      );
+
+      final debugLog = logs.firstWhere((l) => l.startsWith('Remote: '));
+      expect(debugLog, 'Remote: [31mhello world');
+      expect(debugLog, isNot(contains('\x1b')));
+      expect(debugLog, isNot(contains('\n')));
+    });
+
+    test('does not throw when onMessage closes transport and returns false',
+        () async {
+      late final SSHTransport transport;
+      transport = SSHTransport(
+        _CaptureSocket(),
+        onMessage: (_) {
+          transport.close();
+          return false;
+        },
+      )
+        ..isFirstKex = false
+        ..kexInProgress = false;
+
+      await expectLater(
+        transport.handleMessage(Uint8List.fromList([255])),
+        completes,
+      );
+    });
+
+    test('GEX forward state machine expects 20 -> 31 -> 33 -> 21 -> 20',
+        () async {
+      final transport = SSHTransport(
+        _CaptureSocket(),
+        algorithms: const SSHAlgorithms(
+          kex: [SSHKexType.dhGexSha256],
+          hostkey: [SSHHostkeyType.ed25519],
+          cipher: [SSHCipherType.aes128ctr],
+          mac: [SSHMacType.hmacSha256],
+        ),
+      )
+        ..receivedVersion('SSH-2.0-test')
+        ..kexInProgress = true
+        ..sentKexInit = true;
+      addTearDown(transport.close);
+
+      expect(transport.nextKexMessage, SSH_Message_KexInit.messageId);
+      await transport.handleMessage(
+        _kexInit(kexAlgorithms: const ['diffie-hellman-group-exchange-sha256'])
+            .encode(),
+      );
+      expect(transport.nextKexMessage, SSH_Message_KexDH_Reply.messageId);
+
+      // Sending 33 (GEX_REPLY) before 31 (GEX_GROUP) must fail.
+      await expectLater(
+        transport.handleMessage(Uint8List.fromList([33])),
+        throwsA(isA<SSHHandshakeError>()),
+      );
+
+      // Delivering 31 (GEX_GROUP) advances next expected message to 33.
+      final groupMsg = (SSHMessageWriter()
+            ..writeUint8(SSH_Message_KexDH_GexGroup.messageId)
+            ..writeMpint(BigInt.from(23))
+            ..writeMpint(BigInt.from(5)))
+          .takeBytes();
+      await transport.handleMessage(groupMsg);
+      expect(transport.nextKexMessage, SSH_Message_KexDH_GexReply.messageId);
     });
   });
 
@@ -506,6 +669,173 @@ void main() {
             (e) => e.message,
             'message',
             'MAC mismatch',
+          ),
+        ),
+      );
+    });
+
+    test(
+        'non-ETM handles split packet when remaining 12-byte MAC is smaller than block size',
+        () async {
+      final key = Uint8List.fromList(List.generate(32, (i) => i));
+      final iv = Uint8List.fromList(List.generate(16, (i) => i + 32));
+      final macKey = Uint8List.fromList(List.generate(32, (i) => i + 64));
+
+      // Build a 16-byte plaintext packet + 12-byte hmac-sha2-256-96 MAC.
+      final payload = Uint8List.fromList([94, 1, 2, 3]);
+      final plain = SSHPacket.pack(payload, align: 16);
+      expect(plain.length, 16);
+      final encrypted = SSHCipherType.aes256ctr
+          .createCipher(key, iv, forEncryption: true)
+          .processAll(plain);
+      final macGen = SSHMacType.hmacSha256_96.createMac(macKey)
+        ..updateAll(Uint8List(4))
+        ..updateAll(plain);
+      final mac = macGen.finish();
+      expect(mac.length, 12);
+
+      final socket = _CaptureSocket();
+      final received = Completer<Uint8List>();
+      final transport = SSHTransport(
+        socket,
+        algorithms: const SSHAlgorithms(
+          cipher: [SSHCipherType.aes256ctr],
+          mac: [SSHMacType.hmacSha256_96],
+        ),
+        onPacket: received.complete,
+      )
+        ..receivedVersion('SSH-2.0-test')
+        ..remoteCipherType = SSHCipherType.aes256ctr
+        ..remoteMacType = SSHMacType.hmacSha256_96
+        ..decryptCipher =
+            SSHCipherType.aes256ctr.createCipher(key, iv, forEncryption: false)
+        ..remoteMac = SSHMacType.hmacSha256_96.createMac(macKey);
+      addTearDown(transport.close);
+
+      // Deliver ciphertext (16 bytes) first, then the 12-byte MAC (< blockSize 16).
+      socket.feed(encrypted);
+      await Future<void>.delayed(Duration.zero);
+      socket.feed(mac);
+
+      expect(
+          await received.future.timeout(const Duration(seconds: 2)), payload);
+    });
+
+    test('non-ETM with valid MAC still rejects invalid padding', () async {
+      final key = Uint8List.fromList(List.generate(32, (i) => i));
+      final iv = Uint8List.fromList(List.generate(16, (i) => i + 32));
+      final macKey = Uint8List.fromList(List.generate(32, (i) => i + 64));
+
+      // 32-byte packet with invalid padding_length = 30 (> packetLength 28).
+      final plain = Uint8List(32);
+      ByteData.sublistView(plain).setUint32(0, 28);
+      plain[4] = 30;
+      final encrypted = SSHCipherType.aes256ctr
+          .createCipher(key, iv, forEncryption: true)
+          .processAll(plain);
+      final macGen = SSHMacType.hmacSha256.createMac(macKey)
+        ..updateAll(Uint8List(4))
+        ..updateAll(plain);
+      final mac = macGen.finish();
+
+      final socket = _CaptureSocket();
+      final transport = SSHTransport(
+        socket,
+        algorithms: const SSHAlgorithms(
+          cipher: [SSHCipherType.aes256ctr],
+          mac: [SSHMacType.hmacSha256],
+        ),
+      )
+        ..receivedVersion('SSH-2.0-test')
+        ..remoteCipherType = SSHCipherType.aes256ctr
+        ..remoteMacType = SSHMacType.hmacSha256
+        ..decryptCipher =
+            SSHCipherType.aes256ctr.createCipher(key, iv, forEncryption: false)
+        ..remoteMac = SSHMacType.hmacSha256.createMac(macKey);
+      addTearDown(transport.close);
+
+      socket.feed(Uint8List.fromList([...encrypted, ...mac]));
+      await expectLater(
+        transport.done,
+        throwsA(
+          isA<SSHPacketError>().having(
+            (e) => e.message,
+            'message',
+            contains('Invalid payload length'),
+          ),
+        ),
+      );
+    });
+
+    test('CBC rekey sending NEWKEYS never emits a trailing old-key IGNORE', () {
+      final socket = _CaptureSocket();
+      final transport = SSHTransport(
+        socket,
+        algorithms: const SSHAlgorithms(
+          cipher: [SSHCipherType.aes128cbc],
+          mac: [SSHMacType.hmacSha256],
+        ),
+      )
+        ..receivedVersion('SSH-2.0-test')
+        ..kexType = SSHKexType.x25519Rfc
+        ..sharedSecret = BigInt.from(11)
+        ..exchangeHash = Uint8List.fromList(List.filled(32, 1))
+        ..sessionId = Uint8List.fromList(List.filled(32, 2))
+        ..clientCipherType = SSHCipherType.aes128cbc
+        ..clientMacType = SSHMacType.hmacSha256
+        ..applyLocalKeys()
+        ..kexInProgress = true;
+      addTearDown(transport.close);
+
+      // Run 50 times (at 10% probability, failure rate would be 1 - 0.9^50 = 99.5%).
+      for (var i = 0; i < 50; i++) {
+        socket.packets.clear();
+        transport.sendPacket(SSH_Message_NewKeys().encode());
+        expect(socket.packets, hasLength(1));
+      }
+    });
+
+    test('rejects unaligned clear-text and AES-GCM packet lengths', () async {
+      // Clear-text: 4 + 6 = 10, not a multiple of 8.
+      final clearSocket = _CaptureSocket();
+      final clearTx = SSHTransport(clearSocket)
+        ..receivedVersion('SSH-2.0-test');
+      addTearDown(clearTx.close);
+      final badClear = Uint8List(10);
+      ByteData.sublistView(badClear).setUint32(0, 6);
+      clearSocket.feed(badClear);
+      await expectLater(
+        clearTx.done,
+        throwsA(
+          isA<SSHPacketError>().having(
+            (e) => e.message,
+            'message',
+            contains('not a multiple of 8'),
+          ),
+        ),
+      );
+
+      // AES-GCM: packetLength = 20, not a multiple of blockSize 16.
+      final gcmSocket = _CaptureSocket();
+      final gcmRx = SSHTransport(
+        gcmSocket,
+        algorithms: const SSHAlgorithms(cipher: [SSHCipherType.aes256gcm]),
+      )
+        ..receivedVersion('SSH-2.0-test')
+        ..remoteCipherType = SSHCipherType.aes256gcm
+        ..remoteAeadKey = Uint8List(32)
+        ..remoteAeadFixedNonce = Uint8List(12);
+      addTearDown(gcmRx.close);
+      final badGcm = Uint8List(4 + 20 + 16);
+      ByteData.sublistView(badGcm).setUint32(0, 20);
+      gcmSocket.feed(badGcm);
+      await expectLater(
+        gcmRx.done,
+        throwsA(
+          isA<SSHPacketError>().having(
+            (e) => e.message,
+            'message',
+            contains('not a multiple of block size 16'),
           ),
         ),
       );

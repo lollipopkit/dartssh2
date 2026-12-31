@@ -526,7 +526,12 @@ class SSHTransport {
       _bytesSent = 0;
     }
 
-    if (_encryptCipher != null && (Random().nextInt(10) == 0)) {
+    if (!_kexInProgress &&
+        _encryptCipher != null &&
+        data.isNotEmpty &&
+        data[0] != SSH_Message_Ignore.messageId &&
+        data[0] != SSH_Message_NewKeys.messageId &&
+        _paddingRandom.nextInt(10) == 0) {
       _sendIgnoreMessageIfNeeded();
     }
   }
@@ -972,6 +977,12 @@ class SSHTransport {
 
     final packetLength = SSHPacket.readPacketLength(_buffer.data);
     _verifyPacketLength(packetLength);
+    if ((4 + packetLength) % SSHPacket.minAlign != 0) {
+      throw SSHPacketError(
+        'Clear-text packet length ${4 + packetLength} is not a multiple of '
+        '${SSHPacket.minAlign}',
+      );
+    }
 
     if (_buffer.length < packetLength + 4) {
       return null;
@@ -997,17 +1008,16 @@ class SSHTransport {
     }
 
     final blockSize = _decryptCipher!.blockSize;
-    if (_buffer.length < blockSize) {
-      return null;
-    }
-
     final macType = _remoteMacType!;
     final isEtm = macType.isEtm;
     final macLength = _remoteMac!.macSize;
 
     if (isEtm) {
       // For ETM (Encrypt-Then-MAC) algorithms, the packet length is in plaintext
-      // followed by the encrypted payload and then the MAC
+      // followed by the encrypted payload and then the MAC.
+      if (_buffer.length < 4) {
+        return null;
+      }
 
       // Read the packet length from the plaintext data
       final packetLength = SSHPacket.readPacketLength(_buffer.data);
@@ -1066,6 +1076,9 @@ class SSHTransport {
       // inspecting padding (avoiding a padding oracle), then validate padding.
 
       if (_decryptBuffer.isEmpty) {
+        if (_buffer.length < blockSize) {
+          return null;
+        }
         final firstBlock = _buffer.consumeView(blockSize);
         _decryptBuffer.add(_decryptCipher!.process(firstBlock));
       }
@@ -1124,6 +1137,12 @@ class SSHTransport {
 
     final packetLength = SSHPacket.readPacketLength(_buffer.data);
     _verifyPacketLength(packetLength);
+    if (packetLength % cipherType.blockSize != 0) {
+      throw SSHPacketError(
+        'Encrypted AEAD packet length $packetLength is not a multiple of '
+        'block size ${cipherType.blockSize}',
+      );
+    }
 
     final tagLength = cipherType.aeadTagSize;
     if (_buffer.length < 4 + packetLength + tagLength) {
@@ -1189,6 +1208,15 @@ class SSHTransport {
     expectedPacketAlign ??= _decryptCipher == null
         ? SSHPacket.minAlign
         : max(SSHPacket.minAlign, _decryptCipher!.blockSize);
+
+    final alignedLength =
+        (includePacketLength ? 4 : 0) + 1 + payloadLength + paddingLength;
+    if (alignedLength % expectedPacketAlign != 0) {
+      throw SSHPacketError(
+        'Packet length $alignedLength is not a multiple of '
+        '$expectedPacketAlign',
+      );
+    }
 
     final minPaddingLength = includePacketLength
         ? SSHPacket.paddingLength(payloadLength, align: expectedPacketAlign)
@@ -1288,6 +1316,7 @@ class SSHTransport {
     // 3) Poly1305 over raw enc_len || enc_body per OpenSSH protocol.
     final tag =
         poly1305(polyKey, Uint8List.sublistView(sealed, 0, packet.length));
+    polyBlock.fillRange(0, 64, 0);
     sealed.setRange(packet.length, sealed.length, tag);
     return sealed;
   }
@@ -1332,6 +1361,7 @@ class SSHTransport {
     final polyKey = Uint8List.sublistView(polyBlock, 0, 32);
 
     final expectedTag = poly1305(polyKey, ciphertext);
+    polyBlock.fillRange(0, 64, 0);
     if (!constantTimeEquals(expectedTag, tag)) {
       throw SSHPacketError('AEAD decrypt/authentication failed: tag mismatch');
     }
@@ -1445,6 +1475,7 @@ class SSHTransport {
   void _applyRemoteKeys() {
     final cipherType = isClient ? _serverCipherType : _clientCipherType;
     if (cipherType == null) throw StateError('No cipher type selected');
+    _decryptBuffer.clear();
 
     if (cipherType.isAead) {
       if (cipherType.name == 'chacha20-poly1305@openssh.com') {
@@ -1817,8 +1848,9 @@ class SSHTransport {
     printTrace?.call('-> $socket: $message');
     sendPacket(message.encode());
 
-    // [sendPacket] already advanced the sequence number past NEWKEYS, so under
-    // strict key exchange the next outgoing packet must start at zero.
+    // [sendPacket] already advanced the sequence number past NEWKEYS. Under
+    // strict key exchange (OpenSSH PROTOCOL §1.9), sequence numbers reset to
+    // zero after every NEWKEYS (both initial KEX and rekeys).
     if (_strictKex) {
       _localPacketSN.reset();
     }
@@ -1892,7 +1924,7 @@ class SSHTransport {
         final debug = SSH_Message_Debug.decode(message);
         printTrace?.call('<- $socket: $debug');
         printDebug?.call(
-          'Remote: ${utf8.decode(debug.message, allowMalformed: true)}',
+          'Remote: ${_sanitizeVersionText(utf8.decode(debug.message, allowMalformed: true))}',
         );
         return;
       case SSH_Message_KexInit.messageId:
@@ -1968,10 +2000,16 @@ class SSHTransport {
         'received during key exchange',
       );
     }
+    if (messageId >= 20 && messageId <= 49) {
+      throw SSHHandshakeError(
+        'Unexpected key exchange message $messageId during key exchange',
+      );
+    }
     _sendUnimplemented(messageId);
   }
 
   void _sendUnimplemented(int messageId) {
+    if (isClosed) return;
     final message = SSH_Message_Unimplemented(_remotePacketSN.value);
     printDebug?.call(
       'Unsupported SSH message $messageId at packet '
@@ -2586,6 +2624,7 @@ class SSHTransport {
     _sentKexInit = false;
     _receivedKexInit = false;
     _isFirstKex = false;
+    // Strict KEX resets sequence numbers after every NEWKEYS (OpenSSH PROTOCOL §1.9).
     if (_strictKex) {
       _resetRemotePacketSN = true;
     }
@@ -2609,14 +2648,13 @@ class SSHTransport {
 
   /// Returns true if both encryption ciphers are initialized (confidentiality is provided).
   bool get hasConfidentiality {
-    final aeadReadyGcm = _localAeadKey != null && _remoteAeadKey != null;
-    final aeadReadyChaCha = _localChaChaEncKey != null &&
-        _localChaChaLenKey != null &&
-        _remoteChaChaEncKey != null &&
-        _remoteChaChaLenKey != null;
-    return aeadReadyGcm ||
-        aeadReadyChaCha ||
-        (_encryptCipher != null && _decryptCipher != null);
+    final localReady = _localAeadKey != null ||
+        (_localChaChaEncKey != null && _localChaChaLenKey != null) ||
+        _encryptCipher != null;
+    final remoteReady = _remoteAeadKey != null ||
+        (_remoteChaChaEncKey != null && _remoteChaChaLenKey != null) ||
+        _decryptCipher != null;
+    return localReady && remoteReady;
   }
 
   /// Returns true if both MACs are initialized (MAC protection is provided).
@@ -2630,15 +2668,16 @@ class SSHTransport {
 
   /// Returns true if integrity protection is provided.
   ///
-  /// This is true when AEAD keys are initialized in both directions
-  /// (GCM, ChaCha20-Poly1305), or when traditional MAC algorithms are
-  /// initialized in both directions.
+  /// This is true when AEAD keys or traditional MAC algorithms are initialized
+  /// in both directions (including asymmetric cipher suites).
   bool get hasIntegrityProtection {
-    final usingAeadLocal = _localAeadKey != null || _localChaChaEncKey != null;
-    final usingAeadRemote =
-        _remoteAeadKey != null || _remoteChaChaEncKey != null;
-    if (usingAeadLocal && usingAeadRemote) return true;
-    return _localMac != null && _remoteMac != null;
+    final localReady = _localAeadKey != null ||
+        (_localChaChaEncKey != null && _localChaChaLenKey != null) ||
+        _localMac != null;
+    final remoteReady = _remoteAeadKey != null ||
+        (_remoteChaChaEncKey != null && _remoteChaChaLenKey != null) ||
+        _remoteMac != null;
+    return localReady && remoteReady;
   }
 
   /// Initiates a client-side re-key operation. This can be called

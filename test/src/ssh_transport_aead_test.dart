@@ -362,7 +362,7 @@ void main() {
         final resultNoHeader = transport.consumeAeadPacket(cipherType);
         expect(resultNoHeader, isNull);
 
-        transport.buffer.add(Uint8List.fromList([0, 0, 0, 20, 1, 2, 3]));
+        transport.buffer.add(Uint8List.fromList([0, 0, 0, 32, 1, 2, 3]));
 
         final resultPartial = transport.consumeAeadPacket(cipherType);
         expect(resultPartial, isNull);

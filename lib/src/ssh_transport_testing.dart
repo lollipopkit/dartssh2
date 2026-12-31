@@ -52,6 +52,7 @@ extension SSHTransportTesting on SSHTransport {
   SSHPacketSN get localPacketSN => _localPacketSN;
   SSHPacketSN get remotePacketSN => _remotePacketSN;
   void sendKexInit() => _sendKexInit();
+  void sendNewKeys() => _sendNewKeys();
   bool verifyHostkey({
     required SSHHostkeyType? type,
     required Uint8List keyBytes,

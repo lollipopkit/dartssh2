@@ -1,6 +1,3 @@
-@TestOn('vm')
-library;
-
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -87,6 +84,42 @@ void main() {
           );
         }
       }
+    }
+  });
+
+  test('ChaCha20 portable fallback matches RFC 8439 vectors and 64-bit counter',
+      () {
+    for (final (key, nonce, counter, text, result) in chacha20Vectors) {
+      final whole = _hex(nonce);
+      final upper = ByteData.sublistView(whole).getUint32(0, Endian.little);
+      final data = text.isEmpty ? Uint8List(64) : _hex(text);
+      chacha20XorPortable(
+        _hex(key),
+        Uint8List.sublistView(whole, 4),
+        upper << 32 | counter,
+        data,
+      );
+      expect(hex.encode(data), result);
+    }
+
+    final key = Uint8List.fromList(List.generate(32, (i) => i));
+    final nonce = Uint8List(8);
+    final fast = Uint8List(128);
+    final portable = Uint8List(128);
+    chacha20Xor(key, nonce, 0xffffffff, fast);
+    chacha20XorPortable(key, nonce, 0xffffffff, portable);
+    expect(portable, fast);
+  });
+
+  test('Poly1305 portable fallback matches RFC 8439 vectors and fast path', () {
+    for (final (key, text, tag) in poly1305Vectors) {
+      expect(hex.encode(poly1305Portable(_hex(key), _hex(text))), tag);
+    }
+    final key = Uint8List.fromList(List.generate(32, (i) => (i * 7) & 0xff));
+    for (final length in [0, 1, 15, 16, 17, 63, 64, 130]) {
+      final data =
+          Uint8List.fromList(List.generate(length, (i) => (i * 13) & 0xff));
+      expect(poly1305Portable(key, data), poly1305(key, data));
     }
   });
 

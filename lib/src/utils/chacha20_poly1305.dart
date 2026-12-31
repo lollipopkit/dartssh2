@@ -1,5 +1,7 @@
 import 'dart:typed_data';
 
+import 'package:meta/meta.dart';
+
 // ChaCha20 and Poly1305 (RFC 8439) on words of 32 and 26 bits.
 //
 // No branch and no index here comes from a key or from data. An integer that
@@ -8,14 +10,9 @@ import 'dart:typed_data';
 // and typed lists.
 
 /// Whether integers have 64 bits and are stored with the low byte first.
-/// Compiled to JavaScript they don't, and the tags would silently be wrong.
+/// On JavaScript or big-endian hosts, fall back to the portable 32-bit/BigInt
+/// implementations so ChaCha20-Poly1305 works on every platform.
 final _hasWideIntegers = !identical(0, 0.0) && Endian.host == Endian.little;
-
-void _checkPlatform() {
-  if (!_hasWideIntegers) {
-    throw UnsupportedError('ChaCha20-Poly1305 needs integers of 64 bits');
-  }
-}
 
 const _mask32 = 0xffffffff;
 const _mask26 = 0x3ffffff;
@@ -23,10 +20,13 @@ const _mask26 = 0x3ffffff;
 /// XORs [data] in place with the key stream of ChaCha20 (RFC 8439, with the
 /// 64 bit [counter] and 64 bit [nonce] that OpenSSH uses).
 void chacha20Xor(Uint8List key, Uint8List nonce, int counter, Uint8List data) {
-  _checkPlatform();
   if (key.length != 32) throw ArgumentError.value(key.length, 'key.length');
   if (nonce.length != 8) {
     throw ArgumentError.value(nonce.length, 'nonce.length');
+  }
+  if (!_hasWideIntegers) {
+    chacha20XorPortable(key, nonce, counter, data);
+    return;
   }
   const le = Endian.little;
   final k = ByteData.sublistView(key), n = ByteData.sublistView(nonce);
@@ -168,8 +168,10 @@ void chacha20Xor(Uint8List key, Uint8List nonce, int counter, Uint8List data) {
 
 /// The tag of Poly1305 (RFC 8439) for [data] under the one-time [key].
 Uint8List poly1305(Uint8List key, Uint8List data) {
-  _checkPlatform();
   if (key.length != 32) throw ArgumentError.value(key.length, 'key.length');
+  if (!_hasWideIntegers) {
+    return poly1305Portable(key, data);
+  }
   const le = Endian.little;
   final k = ByteData.sublistView(key);
   // Five limbs of 26 bits, "r" with the bits cleared that have to be.
@@ -261,5 +263,194 @@ Uint8List poly1305(Uint8List key, Uint8List data) {
       k.getUint32(28, le) +
       (sum >>> 32);
   out.setUint32(12, sum & _mask32, le);
+  return tag;
+}
+
+/// Portable ChaCha20 fallback for JavaScript (53-bit numbers) and big-endian
+/// hosts. Uses only 32-bit operations and explicit little-endian serialization.
+@visibleForTesting
+void chacha20XorPortable(
+  Uint8List key,
+  Uint8List nonce,
+  int counter,
+  Uint8List data,
+) {
+  if (key.length != 32) throw ArgumentError.value(key.length, 'key.length');
+  if (nonce.length != 8) {
+    throw ArgumentError.value(nonce.length, 'nonce.length');
+  }
+  const le = Endian.little;
+  final k = ByteData.sublistView(key), n = ByteData.sublistView(nonce);
+  final k0 = k.getUint32(0, le), k1 = k.getUint32(4, le);
+  final k2 = k.getUint32(8, le), k3 = k.getUint32(12, le);
+  final k4 = k.getUint32(16, le), k5 = k.getUint32(20, le);
+  final k6 = k.getUint32(24, le), k7 = k.getUint32(28, le);
+  final n0 = n.getUint32(0, le), n1 = n.getUint32(4, le);
+  final stream = Uint8List(64);
+  final streamData = ByteData.sublistView(stream);
+
+  var low = counter & _mask32;
+  var high = (counter ~/ 0x100000000) & _mask32;
+  for (var at = 0; at < data.length; at += 64) {
+    var a0 = 0x61707865, a1 = 0x3320646e, a2 = 0x79622d32, a3 = 0x6b206574;
+    var b0 = k0, b1 = k1, b2 = k2, b3 = k3;
+    var c0 = k4, c1 = k5, c2 = k6, c3 = k7;
+    var d0 = low, d1 = high, d2 = n0, d3 = n1;
+    for (var round = 0; round < 10; round++) {
+      a0 = (a0 + b0) & _mask32;
+      d0 ^= a0;
+      d0 = ((d0 << 16) | (d0 >>> 16)) & _mask32;
+      c0 = (c0 + d0) & _mask32;
+      b0 ^= c0;
+      b0 = ((b0 << 12) | (b0 >>> 20)) & _mask32;
+      a0 = (a0 + b0) & _mask32;
+      d0 ^= a0;
+      d0 = ((d0 << 8) | (d0 >>> 24)) & _mask32;
+      c0 = (c0 + d0) & _mask32;
+      b0 ^= c0;
+      b0 = ((b0 << 7) | (b0 >>> 25)) & _mask32;
+      a1 = (a1 + b1) & _mask32;
+      d1 ^= a1;
+      d1 = ((d1 << 16) | (d1 >>> 16)) & _mask32;
+      c1 = (c1 + d1) & _mask32;
+      b1 ^= c1;
+      b1 = ((b1 << 12) | (b1 >>> 20)) & _mask32;
+      a1 = (a1 + b1) & _mask32;
+      d1 ^= a1;
+      d1 = ((d1 << 8) | (d1 >>> 24)) & _mask32;
+      c1 = (c1 + d1) & _mask32;
+      b1 ^= c1;
+      b1 = ((b1 << 7) | (b1 >>> 25)) & _mask32;
+      a2 = (a2 + b2) & _mask32;
+      d2 ^= a2;
+      d2 = ((d2 << 16) | (d2 >>> 16)) & _mask32;
+      c2 = (c2 + d2) & _mask32;
+      b2 ^= c2;
+      b2 = ((b2 << 12) | (b2 >>> 20)) & _mask32;
+      a2 = (a2 + b2) & _mask32;
+      d2 ^= a2;
+      d2 = ((d2 << 8) | (d2 >>> 24)) & _mask32;
+      c2 = (c2 + d2) & _mask32;
+      b2 ^= c2;
+      b2 = ((b2 << 7) | (b2 >>> 25)) & _mask32;
+      a3 = (a3 + b3) & _mask32;
+      d3 ^= a3;
+      d3 = ((d3 << 16) | (d3 >>> 16)) & _mask32;
+      c3 = (c3 + d3) & _mask32;
+      b3 ^= c3;
+      b3 = ((b3 << 12) | (b3 >>> 20)) & _mask32;
+      a3 = (a3 + b3) & _mask32;
+      d3 ^= a3;
+      d3 = ((d3 << 8) | (d3 >>> 24)) & _mask32;
+      c3 = (c3 + d3) & _mask32;
+      b3 ^= c3;
+      b3 = ((b3 << 7) | (b3 >>> 25)) & _mask32;
+      a0 = (a0 + b1) & _mask32;
+      d3 ^= a0;
+      d3 = ((d3 << 16) | (d3 >>> 16)) & _mask32;
+      c2 = (c2 + d3) & _mask32;
+      b1 ^= c2;
+      b1 = ((b1 << 12) | (b1 >>> 20)) & _mask32;
+      a0 = (a0 + b1) & _mask32;
+      d3 ^= a0;
+      d3 = ((d3 << 8) | (d3 >>> 24)) & _mask32;
+      c2 = (c2 + d3) & _mask32;
+      b1 ^= c2;
+      b1 = ((b1 << 7) | (b1 >>> 25)) & _mask32;
+      a1 = (a1 + b2) & _mask32;
+      d0 ^= a1;
+      d0 = ((d0 << 16) | (d0 >>> 16)) & _mask32;
+      c3 = (c3 + d0) & _mask32;
+      b2 ^= c3;
+      b2 = ((b2 << 12) | (b2 >>> 20)) & _mask32;
+      a1 = (a1 + b2) & _mask32;
+      d0 ^= a1;
+      d0 = ((d0 << 8) | (d0 >>> 24)) & _mask32;
+      c3 = (c3 + d0) & _mask32;
+      b2 ^= c3;
+      b2 = ((b2 << 7) | (b2 >>> 25)) & _mask32;
+      a2 = (a2 + b3) & _mask32;
+      d1 ^= a2;
+      d1 = ((d1 << 16) | (d1 >>> 16)) & _mask32;
+      c0 = (c0 + d1) & _mask32;
+      b3 ^= c0;
+      b3 = ((b3 << 12) | (b3 >>> 20)) & _mask32;
+      a2 = (a2 + b3) & _mask32;
+      d1 ^= a2;
+      d1 = ((d1 << 8) | (d1 >>> 24)) & _mask32;
+      c0 = (c0 + d1) & _mask32;
+      b3 ^= c0;
+      b3 = ((b3 << 7) | (b3 >>> 25)) & _mask32;
+      a3 = (a3 + b0) & _mask32;
+      d2 ^= a3;
+      d2 = ((d2 << 16) | (d2 >>> 16)) & _mask32;
+      c1 = (c1 + d2) & _mask32;
+      b0 ^= c1;
+      b0 = ((b0 << 12) | (b0 >>> 20)) & _mask32;
+      a3 = (a3 + b0) & _mask32;
+      d2 ^= a3;
+      d2 = ((d2 << 8) | (d2 >>> 24)) & _mask32;
+      c1 = (c1 + d2) & _mask32;
+      b0 ^= c1;
+      b0 = ((b0 << 7) | (b0 >>> 25)) & _mask32;
+    }
+    streamData
+      ..setUint32(0, (a0 + 0x61707865) & _mask32, le)
+      ..setUint32(4, (a1 + 0x3320646e) & _mask32, le)
+      ..setUint32(8, (a2 + 0x79622d32) & _mask32, le)
+      ..setUint32(12, (a3 + 0x6b206574) & _mask32, le)
+      ..setUint32(16, (b0 + k0) & _mask32, le)
+      ..setUint32(20, (b1 + k1) & _mask32, le)
+      ..setUint32(24, (b2 + k2) & _mask32, le)
+      ..setUint32(28, (b3 + k3) & _mask32, le)
+      ..setUint32(32, (c0 + k4) & _mask32, le)
+      ..setUint32(36, (c1 + k5) & _mask32, le)
+      ..setUint32(40, (c2 + k6) & _mask32, le)
+      ..setUint32(44, (c3 + k7) & _mask32, le)
+      ..setUint32(48, (d0 + low) & _mask32, le)
+      ..setUint32(52, (d1 + high) & _mask32, le)
+      ..setUint32(56, (d2 + n0) & _mask32, le)
+      ..setUint32(60, (d3 + n1) & _mask32, le);
+
+    final end = data.length - at < 64 ? data.length - at : 64;
+    for (var i = 0; i < end; i++) {
+      data[at + i] ^= stream[i];
+    }
+    low = (low + 1) & _mask32;
+    if (low == 0) {
+      high = (high + 1) & _mask32;
+    }
+  }
+}
+
+final _poly1305P = (BigInt.one << 130) - BigInt.from(5);
+final _poly1305Clamp =
+    BigInt.parse('0ffffffc0ffffffc0ffffffc0fffffff', radix: 16);
+
+/// Portable RFC 8439 Poly1305 fallback for JavaScript and big-endian hosts.
+@visibleForTesting
+Uint8List poly1305Portable(Uint8List key, Uint8List data) {
+  if (key.length != 32) throw ArgumentError.value(key.length, 'key.length');
+  BigInt readLe(Uint8List bytes, int start, int length) {
+    var result = BigInt.zero;
+    for (var i = length - 1; i >= 0; i--) {
+      result = (result << 8) | BigInt.from(bytes[start + i]);
+    }
+    return result;
+  }
+
+  final r = readLe(key, 0, 16) & _poly1305Clamp;
+  final s = readLe(key, 16, 16);
+  var acc = BigInt.zero;
+  for (var at = 0; at < data.length; at += 16) {
+    final len = data.length - at < 16 ? data.length - at : 16;
+    final n = readLe(data, at, len) | (BigInt.one << (len * 8));
+    acc = ((acc + n) * r) % _poly1305P;
+  }
+  final sum = acc + s;
+  final tag = Uint8List(16);
+  for (var i = 0; i < 16; i++) {
+    tag[i] = ((sum >> (8 * i)) & BigInt.from(0xff)).toInt();
+  }
   return tag;
 }
