@@ -97,6 +97,11 @@ class SSHChannelController {
 
   final _terminalState = TerminalState();
 
+  /// Tracks abnormal destruction or transport failures separately from
+  /// [_terminalState] so normal channel completion does not fail an active
+  /// [flush] waiting on [onFlush].
+  final _flushFailureState = TerminalState();
+
   /// An [AsyncQueue] of pending request replies from the remote side.
   late final _requestReplyQueue = AsyncQueue<bool>(
     terminalState: _terminalState,
@@ -290,12 +295,12 @@ class SSHChannelController {
   /// message to the remote side. After this no more data can be sent or
   /// received.
   void destroy([Object? error, StackTrace? stackTrace]) {
+    final destroyError =
+        error ?? SSHStateError('Channel destroyed before flush completed');
+    _flushFailureState.terminate(destroyError, stackTrace);
     if (_done.isCompleted) return;
     _localConsumerCancelled = true;
-    _failFlushBarriers(
-      error ?? SSHStateError('Channel destroyed before flush completed'),
-      stackTrace,
-    );
+    _failFlushBarriers(destroyError, stackTrace);
     _remoteStream.close();
     _localStreamConsumer.cancel();
     _sendEOFIfNeeded();
@@ -552,7 +557,7 @@ class SSHChannelController {
   });
 
   Future<void> flush() {
-    return _terminalState.bind(() async {
+    return _flushFailureState.bind(() async {
       await sent();
       await onFlush?.call();
     });
@@ -561,13 +566,13 @@ class SSHChannelController {
   /// Completes once what was added so far has gone out, as the remote window
   /// takes it.
   Future<void> sent() async {
-    _terminalState.throwIfTerminated();
+    _flushFailureState.throwIfTerminated();
+    if (_localDrained) return;
     if (_localConsumerCancelled) {
       throw SSHStateError('Channel closed before flush completed');
     }
     if (_done.isCompleted) return;
     if (_localStream.isClosed) {
-      if (_localDrained) return;
       final barrier = Completer<void>();
       _flushBarriers.add(barrier);
       _uploadLoop.activate();

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
@@ -274,11 +275,69 @@ void main() {
       await pumpEventQueue();
 
       final terminalError = SSHStateError('transport dropped');
+      final sentExpect = expectLater(sentFuture, throwsA(same(terminalError)));
+      final flushExpect =
+          expectLater(flushFuture, throwsA(same(terminalError)));
       controller.destroy(terminalError);
 
-      await expectLater(sentFuture, throwsA(same(terminalError)));
-      await expectLater(flushFuture, throwsA(same(terminalError)));
+      await sentExpect;
+      await flushExpect;
       await sinkClose.timeout(const Duration(seconds: 1));
+    });
+
+    test('normal channel completion does not fail a pending flush()', () async {
+      final socketFlush = Completer<void>();
+      final controller = SSHChannelController(
+        localId: 1,
+        localMaximumPacketSize: 1024,
+        localInitialWindowSize: 1024,
+        remoteId: 2,
+        remoteMaximumPacketSize: 1024,
+        remoteInitialWindowSize: 1024,
+        sendMessage: (_) {},
+        onFlush: () => socketFlush.future,
+      );
+
+      controller.channel.sink.add(SSHChannelData(Uint8List.fromList([1, 2])));
+      final flushFuture = controller.flush();
+      await pumpEventQueue();
+
+      // Remote closes and local sink drains -> normal channel completion while
+      // onFlush is still pending.
+      controller.handleMessage(SSH_Message_Channel_EOF(recipientChannel: 1));
+      await controller.channel.sink.close();
+      await controller.channel.done.timeout(const Duration(seconds: 1));
+
+      // Pending flush must wait for onFlush and complete normally.
+      var completed = false;
+      unawaited(flushFuture.then((_) => completed = true));
+      await pumpEventQueue();
+      expect(completed, isFalse);
+
+      socketFlush.complete();
+      await expectLater(flushFuture, completes);
+    });
+
+    test('destroy() fails an active flush() waiting on onFlush', () async {
+      final socketFlush = Completer<void>();
+      final controller = SSHChannelController(
+        localId: 1,
+        localMaximumPacketSize: 1024,
+        localInitialWindowSize: 1024,
+        remoteId: 2,
+        remoteMaximumPacketSize: 1024,
+        remoteInitialWindowSize: 1024,
+        sendMessage: (_) {},
+        onFlush: () => socketFlush.future,
+      );
+
+      final flushFuture = controller.flush();
+      await pumpEventQueue();
+
+      final transportError = SSHStateError('socket broken');
+      controller.destroy(transportError);
+
+      await expectLater(flushFuture, throwsA(same(transportError)));
     });
   });
 }
