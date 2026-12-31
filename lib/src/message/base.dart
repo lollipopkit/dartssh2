@@ -22,12 +22,18 @@ part 'msg_kex_ecdh.dart';
 part 'msg_kex.dart';
 part 'msg_request.dart';
 part 'msg_service.dart';
+part 'msg_unimplemented.dart';
 part 'msg_userauth.dart';
 
 sealed class SSHMessage {
   Uint8List encode();
 
   static int readMessageId(Uint8List bytes) {
+    if (bytes.isEmpty) {
+      throw SSHPacketError(
+        'Malformed packet: message payload is empty, cannot read message id',
+      );
+    }
     return bytes[0];
   }
 
@@ -59,6 +65,16 @@ class SSHMessageReader {
 
   SSHMessageReader(this.data) : _byteData = ByteData.sublistView(data);
 
+  /// Throws [SSHPacketError] unless [length] more bytes are available.
+  void _require(int length) {
+    if (length < 0 || length > data.length - _offset) {
+      throw SSHPacketError(
+        'Malformed packet: tried to read $length bytes at offset $_offset '
+        'of a ${data.length} byte message',
+      );
+    }
+  }
+
   /// ByteData view of [data], used for reading numbers.
   final ByteData _byteData;
 
@@ -71,6 +87,7 @@ class SSHMessageReader {
   int get offset => _offset;
 
   void skip(int bytes) {
+    _require(bytes);
     _offset += bytes;
   }
 
@@ -79,28 +96,34 @@ class SSHMessageReader {
   }
 
   int readUint8() {
+    _require(1);
     return _byteData.getUint8(_offset++);
   }
 
   int readUint16() {
+    _require(2);
     final value = _byteData.getUint16(_offset);
     _offset += 2;
     return value;
   }
 
   int readUint32() {
+    _require(4);
     final value = _byteData.getUint32(_offset);
     _offset += 4;
     return value;
   }
 
   int readUint64() {
-    final value = _byteData.getUint64(_offset);
+    _require(8);
+    // Two 32-bit reads rather than getUint64 so JS runtimes are supported.
+    final value = _byteData.getUint64Split(_offset);
     _offset += 8;
     return value;
   }
 
   Uint8List readBytes(int length) {
+    _require(length);
     // Relative to [data], which may itself be a view into a larger buffer.
     final value = Uint8List.sublistView(data, _offset, _offset + length);
     _offset += length;
@@ -109,6 +132,7 @@ class SSHMessageReader {
 
   Uint8List readString() {
     final length = readUint32();
+    _require(length);
     final value = Uint8List.sublistView(data, _offset, _offset + length);
     _offset += length;
     return value;
@@ -124,8 +148,11 @@ class SSHMessageReader {
 
   List<String> readNameList() {
     final string = utf8.decode(readString());
-    final list = string.split(',');
-    return list;
+    // RFC 4251 §5: an empty name-list is encoded as a zero-length string.
+    if (string.isEmpty) {
+      return const [];
+    }
+    return string.split(',');
   }
 
   List<Uint8List> readStringList() {
@@ -220,6 +247,11 @@ class SSHMessageWriter {
 
   /// Write multiple precision integer as a string.
   void writeMpint(BigInt value) {
+    // RFC 4251 §5: zero is encoded as a zero-length string, not a single 0x00.
+    if (value == BigInt.zero) {
+      writeUint32(0);
+      return;
+    }
     writeString(encodeBigInt(value));
   }
 

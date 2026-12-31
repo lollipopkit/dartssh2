@@ -26,6 +26,8 @@ import 'package:dartssh2/src/ssh_userauth.dart';
 import 'package:dartssh2/src/socket/ssh_socket.dart';
 import 'package:dartssh2/src/utils/async_queue.dart';
 import 'package:dartssh2/src/utils/list.dart';
+import 'package:dartssh2/src/utils/pending_requests.dart';
+import 'package:dartssh2/src/utils/terminal_state.dart';
 import 'package:meta/meta.dart';
 
 part 'ssh_client_testing.dart';
@@ -199,7 +201,9 @@ class SSHClient {
 
   /// Set this field to enable setting new passwords when the server requests
   /// changing password when using the 'password' authentication method. Return
-  /// null to skip to the next available authentication method.
+  /// null to skip to the next available authentication method. Leaving it
+  /// unset does the same: the password method is given up and authentication
+  /// continues with the next available one.
   final SSHChangePasswordRequestHandler? onChangePasswordRequest;
 
   /// Set this field to enable the 'keyboard-interactive' authentication method.
@@ -335,7 +339,7 @@ class SSHClient {
       algorithms: algorithms,
       onCheckHostKey: _hostKeyCheck(),
       onReady: _handleTransportReady,
-      onPacket: _handlePacket,
+      onMessage: _handlePacket,
       disableHostkeyVerification: disableHostkeyVerification,
       hostCertificateTrust: hostCertificateTrust,
       version: _ident,
@@ -343,8 +347,9 @@ class SSHClient {
 
     _transport.done.then(
       (_) => _handleTransportClosed(null),
-      onError: (e) => _handleTransportClosed(
-        e is SSHError ? e : SSHSocketError(e),
+      onError: (Object error, StackTrace stackTrace) => _handleTransportClosed(
+        error is SSHError ? error : SSHSocketError(error),
+        stackTrace,
       ),
     );
 
@@ -374,7 +379,12 @@ class SSHClient {
 
   void _startHandshakeTimer() {
     final handshakeTimeout = this.handshakeTimeout;
-    if (handshakeTimeout == null || _transportReady || isClosed) return;
+    if (handshakeTimeout == null ||
+        _transportReady ||
+        isClosed ||
+        _disconnecting) {
+      return;
+    }
     _handshakeTimeoutTimer?.cancel();
     _handshakeTimeoutTimer = Timer(handshakeTimeout, _handleHandshakeTimeout);
   }
@@ -464,17 +474,37 @@ class SSHClient {
   /// The server accepted that request.
   bool _serviceAccepted = false;
 
-  final _globalRequestReplyQueue = AsyncQueue<SSHMessage>();
+  final _terminalState = TerminalState();
+
+  late final _globalRequestReplyQueue = AsyncQueue<SSHMessage>(
+    terminalState: _terminalState,
+  );
 
   final _channelIdAllocator = SSHChannelIdAllocator();
 
-  final _channelOpenReplyWaiters = <int, Completer<SSHMessage>>{};
+  /// Channels for which `SSH_MSG_CHANNEL_OPEN` has been sent and a matching
+  /// confirmation or failure has not yet been received.
+  late final _pendingChannelOpens =
+      PendingRequests<SSHChannelId, SSHChannelController>(
+    terminalState: _terminalState,
+  );
 
   final _channels = <int, SSHChannelController>{};
 
   final _authMethodsLeft = Queue<SSHAuthMethod>();
 
   final _triedAuthMethods = <SSHAuthMethod>{};
+
+  /// Advances whenever authentication moves on, so a credential callback or
+  /// signer completing after its attempt was superseded neither sends a stale
+  /// request nor closes the connection.
+  var _authGeneration = 0;
+
+  bool _isAuthCurrent(int generation) =>
+      !isClosed &&
+      !_disconnecting &&
+      !_authenticated.isCompleted &&
+      generation == _authGeneration;
 
   final _signersLeft = Queue<SSHSigner>();
 
@@ -507,6 +537,10 @@ class SSHClient {
   SSHAuthMethod? _currentAuthMethod;
 
   var _transportReady = false;
+
+  var _disconnecting = false;
+
+  Future<void>? _disconnectFuture;
 
   /// A [Future] that completes when the client has authenticated, or
   /// completes with an error if the client could not authenticate.
@@ -542,8 +576,12 @@ class SSHClient {
     // Lisning on a random port if not specified.
     port ??= 0;
 
-    _sendMessage(SSH_Message_Global_Request.tcpipForward(host, port));
-    final reply = await _globalRequestReplyQueue.next;
+    final reply = await _sendGlobalRequest(
+      SSH_Message_Global_Request.tcpipForward(host, port),
+    );
+
+    // The connection may have ended since the server replied.
+    _terminalState.throwIfTerminated();
 
     if (reply is SSH_Message_Request_Failure) return null;
 
@@ -567,15 +605,15 @@ class SSHClient {
     await _authenticated.future;
 
     if (!_remoteForwards.remove(forward)) return false;
+    forward._connections.close();
 
-    _sendMessage(
+    final reply = await _sendGlobalRequest(
       SSH_Message_Global_Request.cancelTcpipForward(
         bindAddress: forward.host,
         bindPort: forward.port,
       ),
     );
 
-    final reply = await _globalRequestReplyQueue.next;
     if (reply is SSH_Message_Request_Failure) {
       return false;
     }
@@ -609,6 +647,8 @@ class SSHClient {
   /// is supported. Use [filter] to optionally deny specific target
   /// destinations. Use [options] to tune timeouts and connection limits.
   ///
+  /// The server closes automatically when the SSH connection ends.
+  ///
   /// Not supported on platforms without `dart:io`.
   Future<SSHDynamicForward> forwardDynamic({
     String bindHost = '127.0.0.1',
@@ -617,13 +657,17 @@ class SSHClient {
     SSHDynamicConnectionFilter? filter,
   }) async {
     await _authenticated.future;
-    return startDynamicForward(
+    _terminalState.throwIfTerminated();
+    final forward = await startDynamicForward(
       bindHost: bindHost,
       bindPort: bindPort,
       options: options,
       filter: filter,
       dial: forwardLocal,
     );
+    // Closes immediately if the connection ended while binding.
+    _transport.done.whenComplete(forward.close).ignore();
+    return forward;
   }
 
   /// Forward local connections to a remote Unix domain socket at
@@ -814,8 +858,8 @@ class SSHClient {
   /// Create a new [SSHHttpClient] that can be used to make HTTP requests
   /// that are tunneled over the SSH connection. The returned [SSHHttpClient]
   /// is a very basic implementation, only intended for making simple requests.
-  SSHHttpClient httpClient() {
-    return SSHHttpClient(this);
+  SSHHttpClient httpClient({Duration? idleTimeout}) {
+    return SSHHttpClient(this, idleTimeout: idleTimeout);
   }
 
   /// Execute [command] on the remote side non-interactively. Returns a
@@ -869,31 +913,56 @@ class SSHClient {
     final stdoutDone = Completer<void>();
     final stderrDone = Completer<void>();
 
-    session.stdout.listen(
+    final stdoutSub = session.stdout.listen(
       stdout
           ? (data) {
               outputBuilder.add(data);
               stdoutBuilder.add(data);
             }
           : (_) {},
-      onDone: stdoutDone.complete,
-      onError: stdoutDone.completeError,
+      onDone: () {
+        if (!stdoutDone.isCompleted) stdoutDone.complete();
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        if (!stdoutDone.isCompleted) {
+          stdoutDone.completeError(error, stackTrace);
+        }
+      },
+      cancelOnError: true,
     );
 
-    session.stderr.listen(
+    final stderrSub = session.stderr.listen(
       stderr
           ? (data) {
               outputBuilder.add(data);
               stderrBuilder.add(data);
             }
           : (_) {},
-      onDone: stderrDone.complete,
-      onError: stderrDone.completeError,
+      onDone: () {
+        if (!stderrDone.isCompleted) stderrDone.complete();
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        if (!stderrDone.isCompleted) {
+          stderrDone.completeError(error, stackTrace);
+        }
+      },
+      cancelOnError: true,
     );
 
-    await stdoutDone.future;
-    await stderrDone.future;
-    await session.done;
+    try {
+      await Future.wait(
+        [stdoutDone.future, stderrDone.future],
+        eagerError: true,
+      );
+      await session.done;
+    } catch (_) {
+      stdoutDone.future.ignore();
+      stderrDone.future.ignore();
+      await stdoutSub.cancel();
+      await stderrSub.cancel();
+      session.close();
+      rethrow;
+    }
 
     return SSHRunResult(
       output: outputBuilder.takeBytes(),
@@ -907,8 +976,7 @@ class SSHClient {
   /// Send a empty message to the server to keep the connection alive.
   Future<void> ping() async {
     await _authenticated.future;
-    _sendMessage(SSH_Message_Global_Request.keepAlive());
-    await _globalRequestReplyQueue.next;
+    await _sendGlobalRequest(SSH_Message_Global_Request.keepAlive());
   }
 
   /// Shutdown the entire SSH connection. Sessions and channels will also be
@@ -918,10 +986,69 @@ class SSHClient {
     _handshakeTimeoutTimer = null;
     _authTimeoutTimer?.cancel();
     _authTimeoutTimer = null;
+    _keepAlive?.stop();
     _passwordSent = null;
     _passwordRefused = null;
-    _closeChannels();
+    final error = SSHStateError('SSH client closed');
+    _terminatePendingOperations(error);
+    _closeRemoteForwards();
+    _closeChannels(error);
     _transport.close();
+  }
+
+  /// Sends `SSH_MSG_DISCONNECT` (`BY_APPLICATION`) and then closes, so the
+  /// peer sees a clean protocol-level teardown instead of inferring it from
+  /// TCP closure (RFC 4253 §11.1).
+  ///
+  /// Safe to call even if the transport has already died or called
+  /// concurrently: any send or flush failure falls through to [close], and no
+  /// further packets are sent or processed after `SSH_MSG_DISCONNECT`.
+  Future<void> disconnect() => _disconnectFuture ??= _disconnect();
+
+  Future<void> _disconnect() async {
+    if (_transport.isClosed) {
+      close();
+      return;
+    }
+    _disconnecting = true;
+    _handshakeTimeoutTimer?.cancel();
+    _handshakeTimeoutTimer = null;
+    _authTimeoutTimer?.cancel();
+    _authTimeoutTimer = null;
+    _keepAlive?.stop();
+    _passwordSent = null;
+    _passwordRefused = null;
+
+    try {
+      final disconnectMessage = SSH_Message_Disconnect.fromReason(
+        SSHDisconnectReason.byApplication,
+      );
+      try {
+        printTrace?.call('-> $socket: $disconnectMessage');
+      } catch (_) {
+        // Logging failures must not prevent protocol teardown.
+      }
+      final disconnectFuture = _transport.disconnect(
+        disconnectMessage.encode(),
+      );
+
+      // Tear down client-side state synchronously once DISCONNECT has been
+      // handed to the transport so active channels, pending waiters, and
+      // forwards fail immediately without sending post-DISCONNECT packets or
+      // waiting on a slow socket flush.
+      final error = SSHStateError('SSH client closed');
+      _terminatePendingOperations(error);
+      _closeRemoteForwards();
+      _closeChannels(error);
+
+      await disconnectFuture;
+    } catch (_) {
+      // Fall through to close() below so teardown always completes cleanly.
+    } finally {
+      try {
+        close();
+      } catch (_) {}
+    }
   }
 
   /// Force flush any buffered outgoing data to the socket.
@@ -930,17 +1057,48 @@ class SSHClient {
   }
 
   /// Close all channels that are currently open.
-  void _closeChannels() {
+  void _closeChannels([Object? error, StackTrace? stackTrace]) {
     for (final channel in _channels.values) {
-      channel.destroy();
+      channel.destroy(error, stackTrace);
       _channelIdAllocator.release(channel.localId);
     }
 
     _channels.clear();
   }
 
+  void _closeRemoteForwards() {
+    for (final forward in _remoteForwards) {
+      if (!forward._connections.isClosed) {
+        forward._connections.close();
+      }
+    }
+    _remoteForwards.clear();
+  }
+
+  void _terminatePendingOperations(Object error, [StackTrace? stackTrace]) {
+    _globalRequestReplyQueue.closeWithError(error, stackTrace);
+
+    for (final id in _pendingChannelOpens.keys) {
+      _channelIdAllocator.release(id);
+    }
+    _pendingChannelOpens.closeWithError(error, stackTrace);
+  }
+
+  Future<SSHMessage> _sendGlobalRequest(SSHMessage request) async {
+    final reply = _globalRequestReplyQueue.next;
+    try {
+      _sendMessage(request);
+    } catch (error, stackTrace) {
+      if (reply is Future<SSHMessage>) reply.ignore();
+      _terminatePendingOperations(error, stackTrace);
+      rethrow;
+    }
+    return await reply;
+  }
+
   void _handleTransportReady() {
     printDebug?.call('SSHClient._onTransportReady');
+    if (_disconnecting) return;
     _transportReady = true;
     _handshakeTimeoutTimer?.cancel();
     _handshakeTimeoutTimer = null;
@@ -956,11 +1114,13 @@ class SSHClient {
     }
     if (_authenticationAsked) return;
     _authenticationAsked = true;
-    if (_transportReady && !_transport.isClosed) _beginAuthPhase();
+    if (_transportReady && !_transport.isClosed && !_disconnecting) {
+      _beginAuthPhase();
+    }
   }
 
   void _beginAuthPhase() {
-    if (_authPhaseStarted) return;
+    if (_authPhaseStarted || _disconnecting) return;
     _authPhaseStarted = true;
     _startAuthTimer();
     _requestAuthentication();
@@ -968,24 +1128,35 @@ class SSHClient {
 
   void _startAuthTimer() {
     final authTimeout = this.authTimeout;
-    if (authTimeout == null || _authenticated.isCompleted || isClosed) return;
+    if (authTimeout == null ||
+        _authenticated.isCompleted ||
+        isClosed ||
+        _disconnecting) {
+      return;
+    }
     _authTimeoutTimer?.cancel();
     _authTimeoutTimer = Timer(authTimeout, _handleAuthTimeout);
   }
 
   /// What [ask] answers, with [authTimeout] paused: the user may be asked, and
   /// the time they take is not the network's.
+  ///
+  /// Scoped to the current [_authGeneration] so a superseded callback settling
+  /// later never restarts [authTimeout] during a newer interactive prompt.
   Future<T> _asked<T>(FutureOr<T> Function() ask) async {
+    final generation = _authGeneration;
     _authTimeoutTimer?.cancel();
     _authTimeoutTimer = null;
     try {
       return await ask();
     } finally {
-      _startAuthTimer();
+      if (_isAuthCurrent(generation)) {
+        _startAuthTimer();
+      }
     }
   }
 
-  void _handleTransportClosed(SSHError? error) {
+  void _handleTransportClosed(SSHError? error, [StackTrace? stackTrace]) {
     printDebug?.call('SSHClient._onTransportClosed');
     if (!_hostVerified.isCompleted) {
       _hostVerified.completeError(
@@ -1014,41 +1185,23 @@ class SSHClient {
     }
     _keepAlive?.stop();
 
-    // Complete any pending channel-open waiters so callers (e.g.
-    // forwardLocalUnix) don't hang forever when the connection drops.
-    for (final entry in _channelOpenReplyWaiters.entries) {
-      if (!entry.value.isCompleted) {
-        entry.value.completeError(error ??
-            SSHStateError('Connection closed while waiting for channel open'));
-      }
-    }
-    _channelOpenReplyWaiters.clear();
-
-    // Fail any pending global request replies (e.g. ping, forwardRemote).
-    _globalRequestReplyQueue.failAll(error ??
-        SSHStateError(
-            'Connection closed while waiting for global request reply'));
-
-    // Fail pending request replies for each channel.
-    for (final controller in _channels.values) {
-      controller.failPendingRequestReplies(error ??
-          SSHStateError(
-              'Connection closed while waiting for channel request reply'));
-    }
+    final terminalError = error ?? SSHStateError('SSH connection closed');
+    _terminatePendingOperations(terminalError, stackTrace);
+    _closeRemoteForwards();
 
     try {
-      _closeChannels();
+      _closeChannels(terminalError, stackTrace);
     } catch (e) {
       printDebug?.call("SSHClient::_handleTransportClosed - error: $e");
     }
   }
 
-  void _handlePacket(Uint8List payload) {
-    try {
-      _dispatchMessage(payload);
-    } catch (e) {
-      rethrow;
-    }
+  /// Whether strict key exchange (Terrapin mitigation) was negotiated.
+  bool get strictKex => _transport.strictKex;
+
+  bool _handlePacket(Uint8List payload) {
+    if (_disconnecting) return true;
+    return _dispatchMessage(payload);
   }
 
   /// Handles a raw SSH packet. This method is only exposed for testing purposes.
@@ -1071,12 +1224,16 @@ class SSHClient {
   }
 
   void _sendMessage(SSHMessage message) {
+    if (_disconnecting) {
+      throw SSHStateError('SSH client is disconnecting');
+    }
     printTrace?.call('-> $socket: $message');
     _transport.sendPacket(message.encode());
   }
 
   /// What a channel sends through: [_sendMessage], except that once the
-  /// transport has closed the message is dropped instead of throwing.
+  /// transport has closed (or disconnect has been sent) the message is dropped
+  /// instead of throwing.
   ///
   /// A channel outlives its transport by a moment — its upload loop can wake
   /// with data before the close reaches it, and destroying it sends EOF —
@@ -1086,59 +1243,93 @@ class SSHClient {
   /// the transport gone nothing can reach the far end anyway, and the channel
   /// reports its end through `done`.
   void _sendChannelMessage(SSHMessage message) {
-    if (_transport.isClosed) return;
+    if (_disconnecting || _transport.isClosed) return;
     _sendMessage(message);
   }
 
   void _catch(FutureOr<dynamic> Function() fn) {
     Future.sync(fn).catchError((e, st) {
-      _transport.closeWithError(SSHInternalError(e), st);
+      if (!_disconnecting) {
+        _transport.closeWithError(SSHInternalError(e), st);
+      }
     });
   }
 
-  void _dispatchMessage(Uint8List message) {
+  /// Like [_catch], but scoped to the current authentication attempt so a
+  /// late failure from a superseded callback never tears down a connection
+  /// that has since moved on, authenticated, or closed.
+  void _catchAuth(FutureOr<dynamic> Function() fn) {
+    final generation = _authGeneration;
+    Future.sync(fn).catchError((e, st) {
+      if (_isAuthCurrent(generation)) {
+        _transport.closeWithError(SSHInternalError(e), st);
+      }
+    });
+  }
+
+  bool _dispatchMessage(Uint8List message) {
     final messageId = SSHMessage.readMessageId(message);
     switch (messageId) {
       case SSH_Message_Service_Accept.messageId:
-        return _handleServiceAccept(message);
+        _handleServiceAccept(message);
+        return true;
       case SSH_Message_Userauth_Success.messageId:
-        return _handleUserauthSuccess();
+        _handleUserauthSuccess();
+        return true;
       case SSH_Message_Userauth_Failure.messageId:
-        return _handleUserauthFailure(message);
+        _handleUserauthFailure(message);
+        return true;
       case SSH_Message_Userauth_Passwd_ChangeReq.messageId:
-        return _handleUserauthIntermidiate(message);
+        _handleUserauthIntermidiate(message);
+        return true;
       case SSH_Message_Userauth_Banner.messageId:
-        return _handleUserauthBanner(message);
+        _handleUserauthBanner(message);
+        return true;
       case SSH_Message_Global_Request.messageId:
-        return _handleGlobalRequest(message);
+        _handleGlobalRequest(message);
+        return true;
       case SSH_Message_Request_Success.messageId:
-        return _handleGlobalRequestSuccess(message);
+        _handleGlobalRequestSuccess(message);
+        return true;
       case SSH_Message_Request_Failure.messageId:
-        return _handleGlobalRequestFailure(message);
+        _handleGlobalRequestFailure(message);
+        return true;
       case SSH_Message_Channel_Open.messageId:
-        return _handleChannelOpen(message);
+        _handleChannelOpen(message);
+        return true;
       case SSH_Message_Channel_Confirmation.messageId:
-        return _handleChannelConfirmation(message);
+        _handleChannelConfirmation(message);
+        return true;
       case SSH_Message_Channel_Open_Failure.messageId:
-        return _handleChannelOpenFailure(message);
+        _handleChannelOpenFailure(message);
+        return true;
       case SSH_Message_Channel_Window_Adjust.messageId:
-        return _handleChannelWindowAdjust(message);
+        _handleChannelWindowAdjust(message);
+        return true;
       case SSH_Message_Channel_Success.messageId:
-        return _handleChannelSuccess(message);
+        _handleChannelSuccess(message);
+        return true;
       case SSH_Message_Channel_Failure.messageId:
-        return _handleChannelFailure(message);
+        _handleChannelFailure(message);
+        return true;
       case SSH_Message_Channel_Data.messageId:
-        return _handleChannelData(message);
+        _handleChannelData(message);
+        return true;
       case SSH_Message_Channel_Extended_Data.messageId:
-        return _handleChannelExtendedData(message);
+        _handleChannelExtendedData(message);
+        return true;
       case SSH_Message_Channel_EOF.messageId:
-        return _handleChannelEOF(message);
+        _handleChannelEOF(message);
+        return true;
       case SSH_Message_Channel_Close.messageId:
-        return _handleChannelClose(message);
+        _handleChannelClose(message);
+        return true;
       case SSH_Message_Channel_Request.messageId:
-        return _handleChannelRequest(message);
+        _handleChannelRequest(message);
+        return true;
       default:
         printDebug?.call('unknown messageId: $messageId');
+        return false;
     }
   }
 
@@ -1166,6 +1357,7 @@ class SSHClient {
   }
 
   void _handleUserauthSuccess() {
+    if (isClosed || _disconnecting || _authenticated.isCompleted) return;
     printTrace?.call('<- $socket: SSH_Message_Userauth_Success');
     printDebug?.call('SSHClient._handleUserauthSuccess');
     _authTimeoutTimer?.cancel();
@@ -1174,7 +1366,9 @@ class SSHClient {
     _passwordRefused = null;
     _authenticated.complete();
     onAuthenticated?.call();
-    _keepAlive?.start();
+    if (!isClosed && !_disconnecting) {
+      _keepAlive?.start();
+    }
   }
 
   void _handleHandshakeTimeout() {
@@ -1182,7 +1376,9 @@ class SSHClient {
 
     _handshakeTimeoutTimer = null;
     final error = SSHHandshakeError('Handshake timed out');
-    _authenticated.completeError(error, StackTrace.current);
+    final stackTrace = StackTrace.current;
+    _authenticated.completeError(error, stackTrace);
+    _transport.closeWithError(error, stackTrace);
   }
 
   void _handleAuthTimeout() {
@@ -1191,13 +1387,15 @@ class SSHClient {
     _authTimeoutTimer = null;
     _passwordSent = null;
     _passwordRefused = null;
-    _authenticated.completeError(
-      SSHAuthAbortError('Authentication timed out'),
-      StackTrace.current,
-    );
+    final error = SSHAuthAbortError('Authentication timed out');
+    final stackTrace = StackTrace.current;
+    _authenticated.completeError(error, stackTrace);
+    _transport.closeWithError(error, stackTrace);
   }
 
   void _handleUserauthFailure(Uint8List payload) {
+    if (isClosed || _authenticated.isCompleted) return;
+    _authGeneration++;
     final message = SSH_Message_Userauth_Failure.decode(payload);
     printTrace?.call('<- $socket: $message');
     printDebug?.call('SSHClient._handleUserauthFailure');
@@ -1232,27 +1430,32 @@ class SSHClient {
   }
 
   void _handleUserauthIntermidiate(Uint8List payload) {
+    if (isClosed || _authenticated.isCompleted) return;
+    _authGeneration++;
     printDebug?.call('SSHClient._handleUserauthIntermidiate');
 
     switch (_currentAuthMethod) {
       case SSHAuthMethod.password:
-        return _catch(() => _handleUserauthPasswordChangeRequest(payload));
+        return _catchAuth(() => _handleUserauthPasswordChangeRequest(payload));
       case SSHAuthMethod.keyboardInteractive:
-        return _catch(() => _handleUserauthInfoRequest(payload));
+        return _catchAuth(() => _handleUserauthInfoRequest(payload));
       case SSHAuthMethod.publicKey:
-        return _catch(() => _handleUserauthPkOk(payload));
+        return _catchAuth(() => _handleUserauthPkOk(payload));
       default:
         printDebug?.call('unknown auth method: $_currentAuthMethod');
     }
   }
 
   Future<void> _handleUserauthPasswordChangeRequest(Uint8List payload) async {
+    final generation = _authGeneration;
     printDebug?.call('SSHClient._handleUserauthPasswordChangeRequest');
 
     // RFC 4252: Password change should be disabled if no confidentiality or MAC
     if (!_hasConfidentiality || !_hasMacProtection) {
       printDebug
           ?.call('Refusing password change - insufficient transport security');
+      _passwordsLeft = false;
+      _passwordSent = null;
       _tryNextAuthMethod();
       return;
     }
@@ -1260,19 +1463,20 @@ class SSHClient {
     final message = SSH_Message_Userauth_Passwd_ChangeReq.decode(payload);
     printTrace?.call('<- $socket: $message');
 
-    if (onChangePasswordRequest == null) {
-      printDebug?.call('No password change handler, trying next method');
-      return _tryNextAuthMethod();
-    }
-
+    // A server may ask for a new password whether or not the application can
+    // supply one, so a missing handler declines the change like a null reply.
+    final handler = onChangePasswordRequest;
     final response =
-        await _asked(() => onChangePasswordRequest!(message.prompt));
-    if (isClosed || _authenticated.isCompleted) return;
+        handler == null ? null : await _asked(() => handler(message.prompt));
+    if (!_isAuthCurrent(generation)) return;
     if (response == null) {
-      printDebug?.call('Password change canceled, trying next method');
+      printDebug?.call('Password change declined, trying next method');
+      _passwordsLeft = false;
+      _passwordSent = null;
       return _tryNextAuthMethod();
     }
 
+    _passwordSent = response.newPassword;
     _sendMessage(SSH_Message_Userauth_Request.newPassword(
       user: username,
       oldPassword: response.oldPassword,
@@ -1281,6 +1485,7 @@ class SSHClient {
   }
 
   Future<void> _handleUserauthInfoRequest(Uint8List payload) async {
+    final generation = _authGeneration;
     printDebug?.call('SSHClient._handleUserauthInfoRequest');
     final message = SSH_Message_Userauth_InfoRequest.decode(payload);
     printTrace?.call('<- $socket: $message');
@@ -1290,7 +1495,7 @@ class SSHClient {
         SSHUserInfoRequest(message.name, message.instruction, message.prompts),
       ),
     );
-    if (isClosed || _authenticated.isCompleted) return;
+    if (!_isAuthCurrent(generation)) return;
 
     if (responses == null) return _tryNextAuthMethod();
 
@@ -1430,14 +1635,14 @@ class SSHClient {
       data: Uint8List(0),
     );
 
-    _sendMessage(confirmation);
-
     final channelController = _acceptChannel(
       localChannelId: localChannelId,
       remoteChannelId: message.senderChannel,
       remoteInitialWindowSize: message.initialWindowSize,
       remoteMaximumPacketSize: message.maximumPacketSize,
     );
+
+    _sendMessage(confirmation);
 
     remoteForward._connections.add(
       SSHForwardChannel(channelController.channel),
@@ -1467,14 +1672,14 @@ class SSHClient {
       data: Uint8List(0),
     );
 
-    _sendMessage(confirmation);
-
     final channelController = _acceptChannel(
       localChannelId: localChannelId,
       remoteChannelId: message.senderChannel,
       remoteInitialWindowSize: message.initialWindowSize,
       remoteMaximumPacketSize: message.maximumPacketSize,
     );
+
+    _sendMessage(confirmation);
 
     onX11Forward!(
       SSHX11Channel(
@@ -1507,7 +1712,6 @@ class SSHClient {
       maximumPacketSize: _maximumPacketSize,
       data: Uint8List(0),
     );
-    _sendMessage(confirmation);
 
     final channelController = _acceptChannel(
       localChannelId: localChannelId,
@@ -1515,6 +1719,8 @@ class SSHClient {
       remoteInitialWindowSize: message.initialWindowSize,
       remoteMaximumPacketSize: message.maximumPacketSize,
     );
+
+    _sendMessage(confirmation);
 
     if (forward == null) {
       SSHAgentChannel(
@@ -1563,7 +1769,11 @@ class SSHClient {
   /// Finds a remote forward that matches the given host and port.
   SSHRemoteForward? _findRemoteForward(String host, int port) {
     final result = _remoteForwards.where(
-      (forward) => forward.host == host && forward.port == port,
+      (forward) =>
+          forward.host == host &&
+          forward.port == port &&
+          // Until the server is told to stop, it goes on sending them.
+          !forward._connections.isClosed,
     );
     return result.isEmpty ? null : result.first;
   }
@@ -1571,29 +1781,31 @@ class SSHClient {
   void _handleChannelConfirmation(Uint8List payload) {
     final message = SSH_Message_Channel_Confirmation.decode(payload);
     printTrace?.call('<- $socket: $message');
-    if (!_channelOpenReplyWaiters.containsKey(message.recipientChannel)) {
-      printDebug?.call(
-          '_handleChannelConfirmation: no pending open for local channel ${message.recipientChannel}, discarding');
-      return;
-    }
-    if (_channels.containsKey(message.recipientChannel)) {
-      printDebug?.call(
-          '_handleChannelConfirmation: channel ${message.recipientChannel} already closed, discarding');
-      return;
-    }
-    _acceptChannel(
+
+    _requirePendingChannelOpen(message.recipientChannel, 'confirmation');
+
+    // Register synchronously before completing the future. CHANNEL_DATA may
+    // immediately follow the confirmation in the same transport input.
+    final channelController = _acceptChannel(
       localChannelId: message.recipientChannel,
       remoteChannelId: message.senderChannel,
       remoteInitialWindowSize: message.initialWindowSize,
       remoteMaximumPacketSize: message.maximumPacketSize,
     );
-    _dispatchChannelOpenReply(message.recipientChannel, message);
+    _pendingChannelOpens.complete(message.recipientChannel, channelController);
   }
 
   void _handleChannelOpenFailure(Uint8List payload) {
     final message = SSH_Message_Channel_Open_Failure.decode(payload);
     printTrace?.call('<- $socket: $message');
-    _dispatchChannelOpenReply(message.recipientChannel, message);
+
+    _requirePendingChannelOpen(message.recipientChannel, 'failure');
+
+    _channelIdAllocator.release(message.recipientChannel);
+    _pendingChannelOpens.fail(
+      message.recipientChannel,
+      SSHChannelOpenError(message.reasonCode, message.description),
+    );
   }
 
   void _handleChannelWindowAdjust(Uint8List payload) {
@@ -1654,9 +1866,10 @@ class SSHClient {
     _sendMessage(SSH_Message_Service_Request('ssh-userauth'));
   }
 
-  void _startAuthentication() => _catch(() async {
+  void _startAuthentication() => _catchAuth(() async {
+        final generation = _authGeneration;
         final agentIdentities = await _fetchAgentKeys();
-        if (!isClosed && !_authenticated.isCompleted) {
+        if (_isAuthCurrent(generation)) {
           _beginAuthentication(agentIdentities);
         }
       });
@@ -1668,7 +1881,9 @@ class SSHClient {
     try {
       final binding = _transport.sessionBinding;
       if (binding != null) await agent.bind(binding, forwarding: false);
-      if (isClosed || _authenticated.isCompleted) return const [];
+      if (isClosed || _disconnecting || _authenticated.isCompleted) {
+        return const [];
+      }
       return await _asked(agent.identities);
     } catch (e) {
       printDebug?.call('SSHClient: the agent offers no keys: $e');
@@ -1971,6 +2186,7 @@ class SSHClient {
   }
 
   void _tryNextAuthMethod() {
+    if (isClosed || _disconnecting || _authenticated.isCompleted) return;
     printDebug?.call('SSHClient._tryNextAuthenticationMethod');
 
     if (_authAttempts >= maxAuthAttempts) {
@@ -1985,10 +2201,11 @@ class SSHClient {
       return;
     }
 
-    if (_currentAuthMethod == SSHAuthMethod.publicKey) {
-      if (_signersLeft.isNotEmpty) {
-        return _authWithNextPublicKey();
-      }
+    if (_currentAuthMethod == SSHAuthMethod.publicKey &&
+        _signersLeft.isNotEmpty) {
+      _authGeneration++;
+      if (_authTimeoutTimer == null) _startAuthTimer();
+      return _catchAuth(_authWithNextPublicKey);
     }
 
     if (_authMethodsLeft.isEmpty) {
@@ -2016,17 +2233,23 @@ class SSHClient {
     _currentAuthMethod = _authMethodsLeft.removeFirst();
     printDebug?.call('_currentAuthMethod = $_currentAuthMethod');
 
+    // Advance only here, after all synchronous guards above, and wrap every
+    // method in _catchAuth so failures are reported under the new generation.
+    _authGeneration++;
+    // Ensure authTimeout is running if an earlier superseded _asked() paused
+    // it; a new method that immediately calls _asked() will pause it again.
+    if (_authTimeoutTimer == null) _startAuthTimer();
     switch (_currentAuthMethod!) {
       case SSHAuthMethod.none:
-        return _authWithNone();
+        return _catchAuth(_authWithNone);
       case SSHAuthMethod.password:
-        return _catch(() => _authWithPassword());
+        return _catchAuth(_authWithPassword);
       case SSHAuthMethod.publicKey:
-        return _authWithNextPublicKey();
+        return _catchAuth(_authWithNextPublicKey);
       case SSHAuthMethod.keyboardInteractive:
-        return _authWithKeyboardInteractive();
+        return _catchAuth(_authWithKeyboardInteractive);
       case SSHAuthMethod.hostbased:
-        return _authWithNextHostbased();
+        return _catchAuth(_authWithNextHostbased);
     }
   }
 
@@ -2043,6 +2266,7 @@ class SSHClient {
   }
 
   Future<void> _authWithPassword() async {
+    final generation = _authGeneration;
     printDebug?.call('SSHClient._authWithPassword');
 
     // RFC 4252: Check confidentiality before sending password
@@ -2054,7 +2278,7 @@ class SSHClient {
     }
 
     final password = await _asked(() => onPasswordRequest!());
-    if (isClosed || _authenticated.isCompleted) return;
+    if (!_isAuthCurrent(generation)) return;
     // The one just refused is a stored one, given each time it is asked for.
     // Sent again until the server hangs up, it locks the account or gets this
     // address banned, and no other method has its turn.
@@ -2100,6 +2324,7 @@ class SSHClient {
   }
 
   Future<void> _handleUserauthPkOk(Uint8List payload) async {
+    final generation = _authGeneration;
     final message = SSH_Message_Userauth_Pk_Ok.decode(payload);
     printTrace?.call('<- $socket: $message');
 
@@ -2127,12 +2352,13 @@ class SSHClient {
     try {
       signature = await _asked(() => signer.sign(challenge));
     } catch (e) {
+      if (!_isAuthCurrent(generation)) return;
       printDebug?.call('SSHClient: signing with ${signer.type} failed: $e');
       _signError = e;
-      if (!isClosed && !_authenticated.isCompleted) _tryNextAuthMethod();
+      _tryNextAuthMethod();
       return;
     }
-    if (isClosed || _authenticated.isCompleted) return;
+    if (!_isAuthCurrent(generation)) return;
 
     _lastSignedPublicKey = publicKey;
     _sendMessage(
@@ -2237,7 +2463,7 @@ class SSHClient {
     }
   }
 
-  Future<SSHChannelController> _openSessionChannel() async {
+  Future<SSHChannelController> _openSessionChannel() {
     final localChannelId = _channelIdAllocator.allocate();
 
     final request = SSH_Message_Channel_Open.session(
@@ -2245,10 +2471,7 @@ class SSHClient {
       initialWindowSize: _initialWindowSize,
       maximumPacketSize: _maximumPacketSize,
     );
-    final open = _waitChannelOpen(localChannelId);
-    _sendMessage(request);
-
-    return await open;
+    return _openChannel(localChannelId, request);
   }
 
   Future<SSHChannelController> _openForwardLocalChannel(
@@ -2256,7 +2479,7 @@ class SSHClient {
     int bindPort,
     String remoteAddress,
     int remotePort,
-  ) async {
+  ) {
     final localChannelId = _channelIdAllocator.allocate();
 
     final request = SSH_Message_Channel_Open.directTcpip(
@@ -2268,15 +2491,12 @@ class SSHClient {
       originatorIP: bindAddress,
       originatorPort: bindPort,
     );
-    final open = _waitChannelOpen(localChannelId);
-    _sendMessage(request);
-
-    return await open;
+    return _openChannel(localChannelId, request);
   }
 
   Future<SSHChannelController> _openForwardLocalUnixChannel(
     String socketPath,
-  ) async {
+  ) {
     final localChannelId = _channelIdAllocator.allocate();
 
     final request = SSH_Message_Channel_Open.directStreamLocal(
@@ -2285,27 +2505,39 @@ class SSHClient {
       maximumPacketSize: _maximumPacketSize,
       socketPath: socketPath,
     );
-    final open = _waitChannelOpen(localChannelId);
-    _sendMessage(request);
-
-    return await open;
+    return _openChannel(localChannelId, request);
   }
 
-  Future<SSHChannelController> _waitChannelOpen(
+  Future<SSHChannelController> _openChannel(
     SSHChannelId localChannelId,
+    SSH_Message_Channel_Open request,
   ) async {
-    final message = await _waitChannelOpenReply(localChannelId);
-    if (message is SSH_Message_Channel_Open_Failure) {
-      _channelIdAllocator.release(localChannelId);
-      throw SSHChannelOpenError(message.reasonCode, message.description);
+    if (_pendingChannelOpens.isWaiting(localChannelId) ||
+        _channels.containsKey(localChannelId)) {
+      throw SSHStateError('Channel $localChannelId is already in use');
     }
 
-    final controller = _channels[localChannelId];
-    if (controller == null) {
-      throw SSHStateError(
-          'Channel $localChannelId was closed before channel-open completed');
+    // Register before sending so a reply delivered synchronously by the
+    // transport still finds its waiter.
+    final Future<SSHChannelController> reply;
+    try {
+      reply = _pendingChannelOpens.wait(localChannelId);
+    } catch (_) {
+      _channelIdAllocator.release(localChannelId);
+      rethrow;
     }
-    return controller;
+
+    try {
+      _sendMessage(request);
+    } catch (error, stackTrace) {
+      reply.ignore();
+      if (_pendingChannelOpens.fail(localChannelId, error, stackTrace)) {
+        _channelIdAllocator.release(localChannelId);
+      }
+      rethrow;
+    }
+
+    return await reply;
   }
 
   SSHChannelController _acceptChannel({
@@ -2314,6 +2546,10 @@ class SSHClient {
     required int remoteInitialWindowSize,
     required int remoteMaximumPacketSize,
   }) {
+    if (_channels.containsKey(localChannelId)) {
+      throw SSHStateError('Channel $localChannelId is already open');
+    }
+
     final channelController = SSHChannelController(
       localId: localChannelId,
       localInitialWindowSize: _initialWindowSize,
@@ -2330,24 +2566,11 @@ class SSHClient {
     return channelController;
   }
 
-  Future<SSHMessage> _waitChannelOpenReply(SSHChannelId id) async {
-    final waiter = _channelOpenReplyWaiters[id];
-    if (waiter != null) {
-      printDebug?.call('_waitChannelOpenReply: already waiting for $id');
-      return waiter.future;
-    }
-    final replyCompleter = Completer<SSHMessage>();
-    _channelOpenReplyWaiters[id] = replyCompleter;
-    return replyCompleter.future;
-  }
-
-  void _dispatchChannelOpenReply(SSHChannelId id, SSHMessage message) {
-    if (!_channelOpenReplyWaiters.containsKey(id)) {
-      printDebug?.call('_dispatchChannelOpenReply: no pending request for $id');
-      return;
-    }
-    final replyCompleter = _channelOpenReplyWaiters.remove(id)!;
-    replyCompleter.complete(message);
+  void _requirePendingChannelOpen(SSHChannelId id, String replyType) {
+    if (_pendingChannelOpens.isWaiting(id)) return;
+    throw SSHStateError(
+      'Received channel open $replyType for non-opening channel $id',
+    );
   }
 }
 
@@ -2454,11 +2677,15 @@ class SSHRemoteForward {
 
   final _connections = StreamController<SSHForwardChannel>();
 
+  /// Connections accepted by the server, each delivered as a channel.
+  ///
+  /// Ends when this forward is closed or cancelled, or when the SSH connection
+  /// closes.
   Stream<SSHForwardChannel> get connections => _connections.stream;
 
   void close() {
     _connections.close();
-    _client.cancelForwardRemote(this);
+    unawaited(_client.cancelForwardRemote(this).catchError((_) => false));
   }
 
   @override

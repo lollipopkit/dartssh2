@@ -3,7 +3,6 @@ import 'dart:typed_data';
 import 'package:dartssh2/src/algorithm/ssh_crypto_backend.dart';
 import 'package:dartssh2/src/ssh_errors.dart';
 import 'package:dartssh2/src/ssh_kex.dart';
-import 'package:dartssh2/src/utils/compute.dart';
 import 'package:dartssh2/src/utils/bigint.dart';
 import 'package:dartssh2/src/utils/list.dart';
 import 'package:pinenacl/tweetnacl.dart';
@@ -20,27 +19,6 @@ class SSHKexX25519 implements SSHKexECDH {
   var _cleared = false;
 
   factory SSHKexX25519({SSHCryptoBackend? backend}) {
-    final privateKey = randomBytes(32);
-    final publicKey = _ScalarMult.scalseMultBase(privateKey);
-    return SSHKexX25519._(
-      privateKey: privateKey,
-      publicKey: publicKey,
-      backend: backend ?? sshCryptoBackend,
-    );
-  }
-
-  SSHKexX25519._({
-    required this.privateKey,
-    required this.publicKey,
-    SSHCryptoBackend? backend,
-  }) : _backend = backend;
-
-  /// The isolate is what makes this async, and a backend removes the need
-  /// for one: scalar multiplication is sub-millisecond in Dart, which is worth
-  /// hiding behind `Isolate.run` and not worth spawning an isolate for once it
-  /// is microseconds. The signature stays a `Future` so callers do not have to
-  /// know which happened.
-  static Future<SSHKexX25519> createAsync({SSHCryptoBackend? backend}) async {
     final pinned = backend ?? sshCryptoBackend;
     final native = pinned?.x25519KeyPair();
     if (native != null) {
@@ -50,13 +28,26 @@ class SSHKexX25519 implements SSHKexECDH {
         backend: pinned,
       );
     }
-    final (privateKey, publicKey) =
-        await sshCompute(_computeX25519KeyPair, null);
+    final privateKey = randomBytes(32);
+    final publicKey = _ScalarMult.scalseMultBase(privateKey);
     return SSHKexX25519._(
       privateKey: privateKey,
       publicKey: publicKey,
       backend: pinned,
     );
+  }
+
+  SSHKexX25519._({
+    required this.privateKey,
+    required this.publicKey,
+    SSHCryptoBackend? backend,
+  }) : _backend = backend;
+
+  /// Runs synchronously without isolate spawn overhead: X25519 scalar
+  /// multiplication is sub-millisecond even in pure Dart, much faster than
+  /// spawning an isolate. Kept async for caller compatibility.
+  static Future<SSHKexX25519> createAsync({SSHCryptoBackend? backend}) async {
+    return SSHKexX25519(backend: backend);
   }
 
   /// Wipes ephemeral private key bytes after key exchange completes or fails.
@@ -67,10 +58,7 @@ class SSHKexX25519 implements SSHKexECDH {
 
   @override
   BigInt computeSecret(Uint8List remotePublicKey) {
-    if (_cleared) {
-      throw StateError('X25519 key exchange secrets have already been cleared');
-    }
-    return _secretFrom(_ScalarMult.scalseMult(privateKey, remotePublicKey));
+    return decodeBigIntWithSign(1, _computeRawSecretSync(remotePublicKey));
   }
 
   Future<BigInt> computeSecretAsync(Uint8List remotePublicKey) async {
@@ -86,36 +74,27 @@ class SSHKexX25519 implements SSHKexECDH {
   /// Needed by hybrid key exchanges such as `mlkem768x25519-sha256` (RFC
   /// 10042), which hash the fixed-width 32-byte `K_CL` rather than an mpint.
   Future<Uint8List> computeRawSecretAsync(Uint8List remotePublicKey) async {
+    return _computeRawSecretSync(remotePublicKey);
+  }
+
+  Uint8List _computeRawSecretSync(Uint8List remotePublicKey) {
     if (_cleared) {
       throw StateError('X25519 key exchange secrets have already been cleared');
     }
-    // Checked here and not only in `_ScalarMult`, which a backend does not go
-    // through: a peer key of the wrong length should fail the same way with a
-    // backend installed as without one.
     if (remotePublicKey.length != _ScalarMult.groupElementLength) {
-      throw ArgumentError('p must be 32 bytes long');
+      throw SSHHandshakeError(
+        'curve25519 peer public key must be 32 bytes, '
+        'got ${remotePublicKey.length}',
+      );
     }
     final native = _backend?.x25519SharedSecret(
       privateKey,
       remotePublicKey,
     );
     if (native != null) return _validateRawSecret(native);
-    final secret = await sshCompute(
-      _computeX25519Secret,
-      (privateKey, remotePublicKey),
+    return _validateRawSecret(
+      _ScalarMult.scalseMult(privateKey, remotePublicKey),
     );
-    return _validateRawSecret(secret);
-  }
-
-  /// The exchange hash input, refusing a secret the peer chose.
-  ///
-  /// RFC 8731 requires this: a peer that sends a low-order point forces a
-  /// shared secret that it knows too, and curve25519 signals that as an
-  /// all-zero output. `TweetNaCl.crypto_scalarmult` returns it without
-  /// complaint, so the check has to be here — on the path every caller takes,
-  /// rather than inside whichever implementation happened to run.
-  static BigInt _secretFrom(Uint8List secret) {
-    return decodeBigIntWithSign(1, _validateRawSecret(secret));
   }
 
   static Uint8List _validateRawSecret(Uint8List secret) {
@@ -124,21 +103,15 @@ class SSHKexX25519 implements SSHKexECDH {
         'curve25519 shared secret must be 32 bytes, got ${secret.length}',
       );
     }
+    var nonZero = 0;
     for (final byte in secret) {
-      if (byte != 0) return secret;
+      nonZero |= byte;
     }
-    throw SSHHandshakeError('curve25519 peer sent a low-order point');
+    if (nonZero == 0) {
+      throw SSHHandshakeError('curve25519 peer sent a low-order point');
+    }
+    return secret;
   }
-}
-
-(Uint8List, Uint8List) _computeX25519KeyPair(void _) {
-  final privateKey = randomBytes(32);
-  final publicKey = _ScalarMult.scalseMultBase(privateKey);
-  return (privateKey, publicKey);
-}
-
-Uint8List _computeX25519Secret((Uint8List, Uint8List) data) {
-  return _ScalarMult.scalseMult(data.$1, data.$2);
 }
 
 /// Scalar multiplication, Implements curve25519.

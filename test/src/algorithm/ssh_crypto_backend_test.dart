@@ -629,9 +629,8 @@ void _asymTests() {
 
     test('a peer key of the wrong length fails the same way either way',
         () async {
-      // The length check lives in `_ScalarMult`, which a backend does not go
-      // through, so without one of its own the error would depend on which
-      // backend happened to be installed.
+      // The length check runs before either the backend or `_ScalarMult`, so
+      // an invalid peer key consistently fails as an SSHHandshakeError.
       for (final backend in [
         _AsymBackend(),
         _AsymBackend(shared: Uint8List(32))
@@ -640,7 +639,7 @@ void _asymTests() {
         final kex = await SSHKexX25519.createAsync();
         expect(
           () => kex.computeSecretAsync(Uint8List(31)),
-          throwsArgumentError,
+          throwsA(isA<SSHHandshakeError>()),
         );
       }
     });

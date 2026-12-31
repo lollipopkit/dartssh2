@@ -1,6 +1,8 @@
 import 'dart:typed_data';
 
 import 'package:dartssh2/src/ssh_errors.dart' show SSHStateError;
+import 'package:dartssh2/src/utils/list.dart';
+import 'package:meta/meta.dart';
 
 /// SSH packet sequence number wraps around to zero after every 2^32
 /// packets. According to RFC4253, this counter should never be reset,
@@ -50,7 +52,8 @@ abstract class SSHPacket {
     final result = BytesBuilder(copy: false);
     result.add(Uint8List.view(header.buffer));
     result.add(payload);
-    result.add(Uint8List(padding));
+    // RFC 4253 §6 requires random padding bytes.
+    result.add(randomBytes(padding));
     return result.takeBytes();
   }
 }
@@ -66,6 +69,10 @@ class SSHPacketSN {
 
   int get value => _value;
 
+  /// Lets tests start near the 2^32 wrap without sending that many packets.
+  @visibleForTesting
+  set value(int value) => _value = value;
+
   // RFC 4251 Section 9.3.3: peers MUST rekey before sequence number wrap
   bool get needsRekey => _value > 0xF0000000; // Trigger rekey before wrap
 
@@ -77,5 +84,10 @@ class SSHPacketSN {
     } else {
       _value++;
     }
+  }
+
+  /// Resets the sequence number back to zero (used by strict key exchange).
+  void reset() {
+    _value = 0;
   }
 }

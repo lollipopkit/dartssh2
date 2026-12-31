@@ -65,37 +65,57 @@ Uint8List _bcryptPbkdf(
 }
 
 abstract class SSHKeyPair {
-  static List<SSHKeyPair> fromPem(String pemText, [String? passphrase]) {
-    final pem = SSHPem.decode(pemText);
-    switch (pem.type) {
-      case 'OPENSSH PRIVATE KEY':
-        final pairs = OpenSSHKeyPairs.decode(pem.content);
-        return pairs.getPrivateKeys(passphrase);
-      case 'RSA PRIVATE KEY':
-        final pair = RsaKeyPair.decode(pem);
-        return [pair.getPrivateKeys(passphrase)];
-      case 'EC PRIVATE KEY':
-        final pair = EcKeyPair.decode(pem);
-        return [pair.getPrivateKeys(passphrase)];
-      default:
-        throw UnsupportedError('Unsupported key type: ${pem.type}');
-    }
-  }
+  /// Decodes private key pair(s) from [pemText].
+  ///
+  /// Throws [SSHKeyDecodeError] if [pemText] is malformed, [SSHKeyDecryptError]
+  /// if [passphrase] is wrong, and [UnsupportedError] for an unsupported key
+  /// type or cipher.
+  static List<SSHKeyPair> fromPem(String pemText, [String? passphrase]) =>
+      _reportMalformed(() {
+        final pem = SSHPem.decode(pemText);
+        switch (pem.type) {
+          case 'OPENSSH PRIVATE KEY':
+            final pairs = OpenSSHKeyPairs.decode(pem.content);
+            return pairs.getPrivateKeys(passphrase);
+          case 'RSA PRIVATE KEY':
+            final pair = RsaKeyPair.decode(pem);
+            return [pair.getPrivateKeys(passphrase)];
+          case 'EC PRIVATE KEY':
+            final pair = EcKeyPair.decode(pem);
+            return [pair.getPrivateKeys(passphrase)];
+          default:
+            throw UnsupportedError('Unsupported key type: ${pem.type}');
+        }
+      });
 
-  static bool isEncryptedPem(String pemText) {
-    final pem = SSHPem.decode(pemText);
-    switch (pem.type) {
-      case 'OPENSSH PRIVATE KEY':
-        final pairs = OpenSSHKeyPairs.decode(pem.content);
-        return pairs.isEncrypted;
-      case 'RSA PRIVATE KEY':
-        final pair = RsaKeyPair.decode(pem);
-        return pair.isEncrypted;
-      case 'EC PRIVATE KEY':
-        final pair = EcKeyPair.decode(pem);
-        return pair.isEncrypted;
-      default:
-        throw UnsupportedError('Unsupported key type: ${pem.type}');
+  /// Determines whether the private key in [pemText] is passphrase-protected.
+  ///
+  /// Throws [SSHKeyDecodeError] if [pemText] is malformed, and
+  /// [UnsupportedError] for an unsupported key type.
+  static bool isEncryptedPem(String pemText) => _reportMalformed(() {
+        final pem = SSHPem.decode(pemText);
+        switch (pem.type) {
+          case 'OPENSSH PRIVATE KEY':
+            final pairs = OpenSSHKeyPairs.decode(pem.content);
+            return pairs.isEncrypted;
+          case 'RSA PRIVATE KEY':
+            final pair = RsaKeyPair.decode(pem);
+            return pair.isEncrypted;
+          case 'EC PRIVATE KEY':
+            final pair = EcKeyPair.decode(pem);
+            return pair.isEncrypted;
+          default:
+            throw UnsupportedError('Unsupported key type: ${pem.type}');
+        }
+      });
+
+  static T _reportMalformed<T>(T Function() decode) {
+    try {
+      return decode();
+    } on FormatException catch (e) {
+      throw SSHKeyDecodeError('Malformed private key', e);
+    } on SSHPacketError catch (e) {
+      throw SSHKeyDecodeError('Malformed private key', e);
     }
   }
 
@@ -415,7 +435,7 @@ abstract mixin class OpenSSHKeyPair implements SSHKeyPair {
   @override
   String toPem({String? passphrase}) {
     final writer = SSHMessageWriter();
-    final checkInt = Random().nextInt(0xFFFFFFFF);
+    final checkInt = ByteData.sublistView(randomBytes(4)).getUint32(0);
 
     writer.writeUint32(checkInt);
     writer.writeUint32(checkInt);
@@ -1198,10 +1218,7 @@ class RsaKeyPair {
   const RsaKeyPair(this.dekInfo, this.keyBlob);
 
   factory RsaKeyPair.decode(SSHPem pem) {
-    final dekInfoHeader = pem.headers['DEK-Info'];
-
-    final dekInfo =
-        dekInfoHeader != null ? RsaKeyPairDEKInfo.parse(dekInfoHeader) : null;
+    final dekInfo = _decodeDekInfoHeader(pem);
 
     final keyBlob = pem.content;
 
@@ -1218,7 +1235,12 @@ class RsaKeyPair {
         throw ArgumentError('passphrase is required for encrypted key');
       }
       final passphraseBytes = Utf8Encoder().convert(passphrase);
-      keyBlob = _decryptPrivateKeyBlob(passphraseBytes);
+      try {
+        keyBlob = _decryptPrivateKeyBlob(passphraseBytes);
+      } on FormatException catch (e) {
+        // Ciphertext is not a whole number of cipher blocks.
+        throw SSHKeyDecodeError('Failed to decrypt private key', e);
+      }
     }
 
     try {
@@ -1237,6 +1259,15 @@ class RsaKeyPair {
 
     if (cipher == null) {
       throw UnsupportedError('Unsupported cipher: ${dekInfo!.algorithm}');
+    }
+
+    // Validate IV length from the PEM header instead of letting a truncated IV
+    // surface as a RangeError or ArgumentError.
+    if (dekInfo!.iv.length != cipher.ivSize) {
+      throw SSHKeyDecodeError(
+        'Invalid DEK-Info IV length: expected ${cipher.ivSize} bytes, '
+        'got ${dekInfo!.iv.length}',
+      );
     }
 
     final kdfHash = _deriveKey(
@@ -1288,6 +1319,16 @@ class RsaKeyPair {
     }
 
     return result.takeBytes();
+  }
+}
+
+RsaKeyPairDEKInfo? _decodeDekInfoHeader(SSHPem pem) {
+  final header = pem.headers['DEK-Info'];
+  if (header == null) return null;
+  try {
+    return RsaKeyPairDEKInfo.parse(header);
+  } on FormatException catch (e) {
+    throw SSHKeyDecodeError('Invalid DEK-Info header', e);
   }
 }
 
@@ -1420,10 +1461,7 @@ class EcKeyPair {
   const EcKeyPair(this.dekInfo, this.keyBlob);
 
   factory EcKeyPair.decode(SSHPem pem) {
-    final dekInfoHeader = pem.headers['DEK-Info'];
-
-    final dekInfo =
-        dekInfoHeader != null ? RsaKeyPairDEKInfo.parse(dekInfoHeader) : null;
+    final dekInfo = _decodeDekInfoHeader(pem);
 
     final keyBlob = pem.content;
 

@@ -4,10 +4,14 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:dartssh2/src/ssh_channel_id.dart';
+import 'package:dartssh2/src/ssh_errors.dart';
 import 'package:dartssh2/src/ssh_transport.dart';
 import 'package:dartssh2/src/utils/async_queue.dart';
 import 'package:dartssh2/src/message/base.dart';
 import 'package:dartssh2/src/utils/stream.dart';
+import 'package:dartssh2/src/utils/terminal_state.dart';
+
+const _maxChannelWindow = 0xffffffff;
 
 /// Handler of channel requests. Return true if the request was handled, false
 /// if the request was not recognized or could not be handled.
@@ -16,9 +20,6 @@ typedef SSHChannelRequestHandler = bool Function(
 );
 
 class SSHChannelController {
-  static const _initialWindowSize = 2 * 1024 * 1024;
-  static const _windowAdjustThreshold = _initialWindowSize / 2;
-
   final int localId;
   final int localMaximumPacketSize;
   final int localInitialWindowSize;
@@ -58,9 +59,28 @@ class SSHChannelController {
   late var _remoteWindow = remoteInitialWindowSize;
 
   /// A [StreamController] that receives data from the remote side.
+  ///
+  /// Both hooks bypass [_windowAdjustThreshold], and `onListen` has to: a
+  /// controller with no listener reports `isPaused`, suppressing grants until
+  /// the first subscription arrives (delivered as `onListen`, never
+  /// `onResume`). Without this, a peer that filled the window before the
+  /// consumer subscribed would stall at zero credit.
   late final _remoteStream = StreamController<SSHChannelData>(
-    onResume: _sendWindowAdjustIfNeeded,
+    onListen: () => _sendWindowAdjustIfNeeded(force: true),
+    onResume: () => _sendWindowAdjustIfNeeded(force: true),
   );
+
+  /// Admitted receive bytes required before granting window credit back.
+  ///
+  /// Defers until half the initial window is consumed, while never deferring
+  /// past `W - P + 1` so the peer always retains at least one max-size packet
+  /// of credit.
+  int get _windowAdjustThreshold {
+    final half = localInitialWindowSize ~/ 2;
+    final keepOnePacket = localInitialWindowSize - localMaximumPacketSize + 1;
+    final threshold = half < keepOnePacket ? half : keepOnePacket;
+    return threshold < 1 ? 1 : threshold;
+  }
 
   /// A [StreamController] that accepts data from local end of the channel.
   final _localStream = StreamController<SSHChannelData>();
@@ -75,12 +95,21 @@ class SSHChannelController {
   /// Handler of channel requests from the remote side.
   late var _requestHandler = _defaultRequestHandler;
 
+  final _terminalState = TerminalState();
+
+  /// Tracks abnormal destruction or transport failures separately from
+  /// [_terminalState] so normal channel completion does not fail an active
+  /// [flush] waiting on [onFlush].
+  final _flushFailureState = TerminalState();
+
   /// An [AsyncQueue] of pending request replies from the remote side.
-  final _requestReplyQueue = AsyncQueue<bool>();
+  late final _requestReplyQueue = AsyncQueue<bool>(
+    terminalState: _terminalState,
+  );
 
   /// Fails all pending request reply waiters.
   void failPendingRequestReplies(Object error, [StackTrace? stackTrace]) {
-    _requestReplyQueue.failAll(error, stackTrace ?? StackTrace.current);
+    _requestReplyQueue.closeWithError(error, stackTrace);
   }
 
   /// true if we have sent an EOF message to the remote side.
@@ -89,19 +118,24 @@ class SSHChannelController {
   /// true if we have sent an close message to the remote side.
   var _hasSentClose = false;
 
+  /// true once [_localStreamConsumer] has been drained to EOF by [_uploadLoop].
+  var _localDrained = false;
+
+  /// true once [_localStreamConsumer] has been cancelled by [close] or [destroy].
+  var _localConsumerCancelled = false;
+
   final _done = Completer<void>();
 
   final _flushBarriers = <Completer<void>>{};
 
-  Future<bool> sendExec(String command) async {
-    sendMessage(
+  Future<bool> sendExec(String command) {
+    return _sendRequest(
       SSH_Message_Channel_Request.exec(
         recipientChannel: remoteId,
         wantReply: true,
         command: command,
       ),
     );
-    return await _requestReplyQueue.next;
   }
 
   Future<bool> sendPtyReq({
@@ -111,8 +145,8 @@ class SSHChannelController {
     int terminalPixelWidth = 0,
     int terminalPixelHeight = 0,
     Uint8List? terminalModes,
-  }) async {
-    sendMessage(
+  }) {
+    return _sendRequest(
       SSH_Message_Channel_Request.pty(
         recipientChannel: remoteId,
         termType: terminalType,
@@ -124,17 +158,15 @@ class SSHChannelController {
         wantReply: true,
       ),
     );
-    return await _requestReplyQueue.next;
   }
 
-  Future<bool> sendShell() async {
-    sendMessage(
+  Future<bool> sendShell() {
+    return _sendRequest(
       SSH_Message_Channel_Request.shell(
         recipientChannel: remoteId,
         wantReply: true,
       ),
     );
-    return await _requestReplyQueue.next;
   }
 
   Future<bool> sendX11Req({
@@ -142,8 +174,8 @@ class SSHChannelController {
     String authenticationProtocol = 'MIT-MAGIC-COOKIE-1',
     required String authenticationCookie,
     int screenNumber = 0,
-  }) async {
-    sendMessage(
+  }) {
+    return _sendRequest(
       SSH_Message_Channel_Request.x11(
         recipientChannel: remoteId,
         wantReply: true,
@@ -153,13 +185,13 @@ class SSHChannelController {
         x11ScreenNumber: screenNumber,
       ),
     );
-    return await _requestReplyQueue.next;
   }
 
   /// Asks for the agent to be forwarded to this session, as OpenSSH asks:
   /// with no reply wanted. A server that refuses (`AllowAgentForwarding no`)
   /// just never opens an agent channel, and the session goes on.
   void sendAgentForwardingRequest() {
+    _terminalState.throwIfTerminated();
     sendMessage(
       SSH_Message_Channel_Request(
         recipientChannel: remoteId,
@@ -169,19 +201,18 @@ class SSHChannelController {
     );
   }
 
-  Future<bool> sendSubsystem(String subsystem) async {
-    sendMessage(
+  Future<bool> sendSubsystem(String subsystem) {
+    return _sendRequest(
       SSH_Message_Channel_Request.subsystem(
         recipientChannel: remoteId,
         subsystemName: subsystem,
         wantReply: true,
       ),
     );
-    return await _requestReplyQueue.next;
   }
 
-  Future<bool> sendEnv(String name, String value) async {
-    sendMessage(
+  Future<bool> sendEnv(String name, String value) {
+    return _sendRequest(
       SSH_Message_Channel_Request.env(
         recipientChannel: remoteId,
         variableName: name,
@@ -189,10 +220,10 @@ class SSHChannelController {
         wantReply: true,
       ),
     );
-    return await _requestReplyQueue.next;
   }
 
   void sendSignal(String signal) {
+    _terminalState.throwIfTerminated();
     sendMessage(
       SSH_Message_Channel_Request.signal(
         recipientChannel: remoteId,
@@ -207,6 +238,7 @@ class SSHChannelController {
     required int pixelWidth,
     required int pixelHeight,
   }) {
+    _terminalState.throwIfTerminated();
     sendMessage(
       SSH_Message_Channel_Request.windowChange(
         recipientChannel: remoteId,
@@ -245,13 +277,14 @@ class SSHChannelController {
   Future<void> close() async {
     if (_done.isCompleted) return;
 
-    _failFlushBarriers(StateError('Channel closed before flush completed'));
+    _localConsumerCancelled = true;
+    _failFlushBarriers(SSHStateError('Channel closed before flush completed'));
     _localStreamConsumer.cancel();
     _sendEOFIfNeeded();
 
     if (_remoteStream.isClosed) {
       _sendCloseIfNeeded();
-      _done.complete();
+      _finish(SSHStateError('Channel closed before receiving request reply'));
       return;
     }
 
@@ -261,14 +294,40 @@ class SSHChannelController {
   /// Closes the channel immediately in both directions. This may send a close
   /// message to the remote side. After this no more data can be sent or
   /// received.
-  void destroy() {
+  void destroy([Object? error, StackTrace? stackTrace]) {
+    final destroyError =
+        error ?? SSHStateError('Channel destroyed before flush completed');
+    _flushFailureState.terminate(destroyError, stackTrace);
     if (_done.isCompleted) return;
-    _failFlushBarriers(StateError('Channel destroyed before flush completed'));
+    _localConsumerCancelled = true;
+    _failFlushBarriers(destroyError, stackTrace);
     _remoteStream.close();
     _localStreamConsumer.cancel();
     _sendEOFIfNeeded();
     _sendCloseIfNeeded();
-    _done.complete();
+    _finish(
+      error ?? SSHStateError('Channel destroyed before receiving reply'),
+      stackTrace,
+    );
+  }
+
+  Future<bool> _sendRequest(SSHMessage request) async {
+    final reply = _requestReplyQueue.next;
+    try {
+      sendMessage(request);
+    } catch (error, stackTrace) {
+      if (reply is Future<bool>) reply.ignore();
+      _requestReplyQueue.closeWithError(error, stackTrace);
+      rethrow;
+    }
+    return await reply;
+  }
+
+  void _finish(Object error, [StackTrace? stackTrace]) {
+    _requestReplyQueue.closeWithError(error, stackTrace);
+    if (!_done.isCompleted) {
+      _done.complete();
+    }
   }
 
   void _handleWindowAdjustMessage(int bytesToAdd) {
@@ -278,8 +337,15 @@ class SSHChannelController {
       throw ArgumentError.value(bytesToAdd, 'bytesToAdd', 'must be positive');
     }
 
-    final next = _remoteWindow + bytesToAdd;
-    _remoteWindow = next & 0xFFFFFFFF; // 2³²-1 Overflow
+    final adjustedWindow = _remoteWindow + bytesToAdd;
+    if (adjustedWindow > _maxChannelWindow) {
+      throw SSHStateError(
+        'Remote window overflow on channel $localId: '
+        '$_remoteWindow + $bytesToAdd exceeds $_maxChannelWindow',
+      );
+    }
+
+    _remoteWindow = adjustedWindow;
 
     if (_remoteWindow > 0) {
       _uploadLoop.activate();
@@ -294,20 +360,40 @@ class SSHChannelController {
       return;
     }
 
-    _remoteStream.add(SSHChannelData(data, type: type));
-
-    _localWindow -= data.length;
-    if (_localWindow < 0) {
-      // Log and recover by issuing a window adjust; negative indicates protocol
-      // mismatch or delay in flow control from the remote. We prefer recovery
-      // to hard-closing for better interoperability.
-      printDebug?.call(
-        'SSHChannel._handleDataMessage: local window underflow '
-        '(localWindow=$_localWindow); recovering with WINDOW_ADJUST',
+    final dataKind = type == null ? 'data' : 'extended data';
+    if (data.length > localMaximumPacketSize) {
+      _failChannel(
+        'Channel $localId closed: peer sent $dataKind packet of '
+        '${data.length} bytes, exceeding maximum packet size '
+        '$localMaximumPacketSize',
       );
+      return;
     }
 
+    if (data.length > _localWindow) {
+      _failChannel(
+        'Channel $localId closed: peer sent $dataKind packet of '
+        '${data.length} bytes, exceeding remaining window $_localWindow',
+      );
+      return;
+    }
+
+    _localWindow -= data.length;
+    _remoteStream.add(SSHChannelData(data, type: type));
     _sendWindowAdjustIfNeeded();
+  }
+
+  /// Tears down this channel after a peer protocol violation, leaving the SSH
+  /// connection and other channels untouched.
+  void _failChannel(String message) {
+    printDebug?.call('SSHChannel._failChannel: $message');
+
+    final error = SSHStateError(message);
+    if (!_remoteStream.isClosed) {
+      _remoteStream.addError(error);
+    }
+
+    destroy(error);
   }
 
   void _handleRequestMessage(SSH_Message_Channel_Request request) {
@@ -336,7 +422,7 @@ class SSHChannelController {
   void _handleCloseMessage() {
     printDebug?.call('SSHChannel._handleCLoseMessage');
     _remoteStream.close();
-    close();
+    unawaited(close());
   }
 
   bool _defaultRequestHandler(SSH_Message_Channel_Request request) {
@@ -348,7 +434,11 @@ class SSHChannelController {
     if (_done.isCompleted) return;
     if (_hasSentEOF) return;
     _hasSentEOF = true;
-    sendMessage(SSH_Message_Channel_EOF(recipientChannel: remoteId));
+    try {
+      sendMessage(SSH_Message_Channel_EOF(recipientChannel: remoteId));
+    } catch (e) {
+      printDebug?.call('SSHChannelController._sendEOFIfNeeded - error: $e');
+    }
   }
 
   void _sendCloseIfNeeded() {
@@ -374,45 +464,24 @@ class SSHChannelController {
     sendMessage(SSH_Message_Channel_Failure(recipientChannel: remoteId));
   }
 
-  void _sendWindowAdjustIfNeeded() {
+  /// Grants admitted receive window back to the peer once
+  /// [_windowAdjustThreshold] bytes have accumulated (or immediately when
+  /// [force] is set by the [_remoteStream] listen/resume hooks).
+  void _sendWindowAdjustIfNeeded({bool force = false}) {
     printDebug?.call('SSHChannel._sendWindowAdjustIfNeeded');
 
     if (_done.isCompleted) return;
     if (_remoteStream.isPaused) return;
 
-    // Only send a window adjust message if the window is below the threshold.
-    // Assumes _windowAdjustThreshold is non-negative.
-    // If _localWindow is negative (an invalid state), it will likely be <= _windowAdjustThreshold.
-    if (_localWindow > _windowAdjustThreshold) return;
-
-    const maxRfcWindowSize = 0xFFFFFFFF; // 2^32 - 1
-
-    // Determine the target window size, respecting RFC limits.
-    // localInitialWindowSize is typically a positive value (e.g., 2MB).
-    final int targetWindow = (localInitialWindowSize > maxRfcWindowSize ||
+    final targetWindow = (localInitialWindowSize > _maxChannelWindow ||
             localInitialWindowSize < 0)
-        ? maxRfcWindowSize
+        ? _maxChannelWindow
         : localInitialWindowSize;
 
-    // If the current local window is already at or above the target,
-    // no further increase is needed.
-    if (_localWindow >= targetWindow) {
-      // As a defensive measure, if _localWindow somehow exceeded the absolute max,
-      // cap it. This is more about correcting an invalid state than calculating
-      // bytesToAdd for this specific adjustment.
-      if (_localWindow > maxRfcWindowSize) {
-        _localWindow = maxRfcWindowSize;
-      }
-      return;
-    }
+    final bytesToAdd = targetWindow - _localWindow;
+    if (bytesToAdd <= 0) return;
+    if (!force && bytesToAdd < _windowAdjustThreshold) return;
 
-    // At this point, _localWindow < targetWindow.
-    // Calculate the number of bytes to add to reach the targetWindow.
-    // This will be a positive value. If _localWindow was negative (erroneous state),
-    // bytesToAdd will be appropriately larger to compensate.
-    final int bytesToAdd = targetWindow - _localWindow;
-
-    // Update our local window state to reflect the window size we are now advertising.
     _localWindow = targetWindow;
 
     sendMessage(SSH_Message_Channel_Window_Adjust(
@@ -435,10 +504,18 @@ class SSHChannelController {
       }
 
       if (data == null) {
+        _localDrained = true;
+        final barriers = _flushBarriers.toList(growable: false);
+        _flushBarriers.clear();
+        for (final barrier in barriers) {
+          if (!barrier.isCompleted) {
+            barrier.complete();
+          }
+        }
         _sendEOFIfNeeded();
 
         if (_remoteStream.isClosed) {
-          close();
+          unawaited(close());
         }
         return;
       }
@@ -479,26 +556,45 @@ class SSHChannelController {
     }
   });
 
-  Future<void> flush() async {
-    await sent();
-    await onFlush?.call();
+  Future<void> flush() {
+    return _flushFailureState.bind(() async {
+      await sent();
+      await onFlush?.call();
+    });
   }
 
   /// Completes once what was added so far has gone out, as the remote window
   /// takes it.
   Future<void> sent() async {
+    _flushFailureState.throwIfTerminated();
+    if (_localDrained) return;
+    if (_localConsumerCancelled) {
+      throw SSHStateError('Channel closed before flush completed');
+    }
     if (_done.isCompleted) return;
+    if (_localStream.isClosed) {
+      final barrier = Completer<void>();
+      _flushBarriers.add(barrier);
+      _uploadLoop.activate();
+      await barrier.future;
+      return;
+    }
     final barrier = Completer<void>();
     _flushBarriers.add(barrier);
-    _localStream.add(_SSHChannelFlushBarrier(barrier));
+    try {
+      _localStream.add(_SSHChannelFlushBarrier(barrier));
+    } catch (_) {
+      _flushBarriers.remove(barrier);
+      rethrow;
+    }
     _uploadLoop.activate();
     await barrier.future;
   }
 
-  void _failFlushBarriers(Object error) {
+  void _failFlushBarriers(Object error, [StackTrace? stackTrace]) {
     for (final barrier in _flushBarriers) {
       if (!barrier.isCompleted) {
-        barrier.completeError(error, StackTrace.current);
+        barrier.completeError(error, stackTrace ?? StackTrace.current);
       }
     }
     _flushBarriers.clear();

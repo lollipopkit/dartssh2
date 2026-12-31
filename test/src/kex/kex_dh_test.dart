@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:dartssh2/src/kex/kex_dh.dart';
+import 'package:dartssh2/src/ssh_errors.dart';
 import 'package:dartssh2/src/utils/bigint.dart';
 import 'package:test/test.dart';
 
@@ -67,6 +68,28 @@ void main() {
 
       final computedSecret = kex.computeSecret(f);
       expect(computedSecret, equals(isA<BigInt>()));
+    });
+
+    test('rejects out-of-range peer public values (RFC 4253 §8)', () async {
+      final kex = SSHKexDH.group14();
+      final badValues = [
+        -BigInt.one,
+        BigInt.zero,
+        BigInt.one,
+        kex.p - BigInt.one,
+        kex.p,
+        kex.p + BigInt.one,
+      ];
+      for (final f in badValues) {
+        expect(
+          () => kex.computeSecret(f),
+          throwsA(isA<SSHHandshakeError>()),
+        );
+        await expectLater(
+          kex.computeSecretAsync(f),
+          throwsA(isA<SSHHandshakeError>()),
+        );
+      }
     });
   });
 

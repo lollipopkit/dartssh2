@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:dartssh2/src/algorithm/ssh_crypto_backend.dart';
 import 'package:dartssh2/src/kex/kex_nist.dart';
 import 'package:dartssh2/src/utils/bigint.dart';
+import 'package:pointycastle/ecc/curves/prime256v1.dart';
 import 'package:pointycastle/ecc/curves/secp256r1.dart';
 import 'package:test/test.dart';
 
@@ -157,6 +158,16 @@ void main() {
       final secret1 = await kex1.computeSecretAsync(kex2.publicKey);
       final secret2 = await kex2.computeSecretAsync(kex1.publicKey);
       expect(secret1, equals(secret2));
+    });
+
+    test('supports PointyCastle ECCurve_prime256v1 alias via software fallback',
+        () {
+      final kex1 = SSHKexNist(curve: ECCurve_prime256v1(), secretBits: 256);
+      final kex2 = SSHKexNist.p256();
+      expect(
+        kex1.computeSecret(kex2.publicKey),
+        equals(kex2.computeSecret(kex1.publicKey)),
+      );
     });
   });
 }

@@ -166,6 +166,43 @@ void main() {
       harness.dispose();
       client.close();
     });
+
+    test('propagates stdout error promptly and closes session', () async {
+      final uncaught = <Object>[];
+      await runZonedGuarded(() async {
+        final controller = SSHChannelController(
+          localId: 1,
+          localMaximumPacketSize: 4,
+          localInitialWindowSize: 16,
+          remoteId: 2,
+          remoteMaximumPacketSize: 16,
+          remoteInitialWindowSize: 16,
+          sendMessage: (_) {},
+        );
+        final session = SSHSession(controller.channel);
+        final client = _TestSSHClient(() async {
+          scheduleMicrotask(() {
+            // Exceed localMaximumPacketSize to deliver an error on channel stream.
+            controller.handleMessage(
+              SSH_Message_Channel_Data(
+                recipientChannel: 1,
+                data: Uint8List(5),
+              ),
+            );
+          });
+          return session;
+        });
+
+        await expectLater(
+          client.runWithResult('cmd'),
+          throwsA(isA<SSHStateError>()),
+        );
+        await expectLater(session.done, completes);
+        client.close();
+      }, (e, _) => uncaught.add(e));
+
+      expect(uncaught, isEmpty);
+    });
   });
 }
 

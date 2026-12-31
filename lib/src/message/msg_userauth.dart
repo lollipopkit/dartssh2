@@ -585,6 +585,7 @@ class SSH_Message_Userauth_InfoResponse implements SSHMessage {
 
   @override
   String toString() {
-    return '$runtimeType(responses: $responses)';
+    // Never log keyboard-interactive responses: they carry passwords and OTPs.
+    return '$runtimeType(responses: ${responses.length})';
   }
 }

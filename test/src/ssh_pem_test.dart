@@ -49,4 +49,37 @@ AA==
       throwsA(isA<ArgumentError>()),
     );
   });
+
+  test('SSHPem preserves colons in header values and round-trips headers', () {
+    const raw = '''-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: AES-128-CBC,00112233:44556677
+
+AA==
+-----END RSA PRIVATE KEY-----''';
+    final decoded = SSHPem.decode(raw);
+    expect(decoded.headers['Proc-Type'], '4,ENCRYPTED');
+    expect(decoded.headers['DEK-Info'], 'AES-128-CBC,00112233:44556677');
+
+    final reencoded = decoded.encode(64);
+    final reparsed = SSHPem.decode(reencoded);
+    expect(reparsed.headers, decoded.headers);
+    expect(reparsed.content, decoded.content);
+  });
+
+  test('SSHPem.encode rejects malformed header names and values', () {
+    final content = Uint8List.fromList([1, 2, 3]);
+    expect(
+      () => SSHPem('TEST', {'Bad:Name': 'v'}, content).encode(64),
+      throwsArgumentError,
+    );
+    expect(
+      () => SSHPem('TEST', {'Bad\nName': 'v'}, content).encode(64),
+      throwsArgumentError,
+    );
+    expect(
+      () => SSHPem('TEST', {'Name': 'bad\rvalue'}, content).encode(64),
+      throwsArgumentError,
+    );
+  });
 }
