@@ -139,6 +139,8 @@ class SSH_Message_Global_Request extends SSHMessage {
           result.add(SSHEd25519PublicKey.decode(blob));
         } else if (type == SSHHostkeyType.mldsa44Ed25519.name) {
           result.add(SSHMldsa44Ed25519PublicKey.decode(blob));
+        } else if (type == SSHHostkeyType.mldsa87P384.name) {
+          result.add(SSHMldsa87P384PublicKey.decode(blob));
         } else if (type == SSHHostkeyType.rsaSha1.name ||
             type == SSHHostkeyType.rsaSha256.name ||
             type == SSHHostkeyType.rsaSha512.name) {

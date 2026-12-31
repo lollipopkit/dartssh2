@@ -39,12 +39,20 @@ Uint8List get mldsa44Ed25519CompositeLabel =>
     Uint8List.fromList(_mldsa44Ed25519CompositeLabelBytes);
 
 /// Constructs the domain-separated composite message representative `M'`:
-/// `Prefix || Label || uint8(ctx.length) || ctx || SHA-512(message)`.
-Uint8List buildMldsa44Ed25519MessageRepresentative(
+/// `Prefix || label || uint8(ctx.length) || ctx || SHA-512(message)`.
+///
+/// Shared by `ssh-mldsa44-ed25519` and `ssh-mldsa87-p384` per
+/// `draft-ietf-sshm-composite-sigs-01` (`ssh_mldsa_composite_m_prime`).
+Uint8List buildMldsaCompositeMessageRepresentative(
+  List<int> label,
   Uint8List message, [
   Uint8List? context,
 ]) {
   final ctx = context ?? Uint8List(0);
+  if (label.isEmpty) {
+    throw ArgumentError.value(
+        label.length, 'label.length', 'must not be empty');
+  }
   if (ctx.length > 255) {
     throw ArgumentError.value(
       ctx.length,
@@ -59,7 +67,7 @@ Uint8List buildMldsa44Ed25519MessageRepresentative(
 
   final out = Uint8List(
     _mldsa44Ed25519CompositePrefixBytes.length +
-        _mldsa44Ed25519CompositeLabelBytes.length +
+        label.length +
         1 +
         ctx.length +
         hash.length,
@@ -71,18 +79,26 @@ Uint8List buildMldsa44Ed25519MessageRepresentative(
     _mldsa44Ed25519CompositePrefixBytes,
   );
   offset += _mldsa44Ed25519CompositePrefixBytes.length;
-  out.setRange(
-    offset,
-    offset + _mldsa44Ed25519CompositeLabelBytes.length,
-    _mldsa44Ed25519CompositeLabelBytes,
-  );
-  offset += _mldsa44Ed25519CompositeLabelBytes.length;
+  out.setRange(offset, offset + label.length, label);
+  offset += label.length;
   out[offset++] = ctx.length;
   out.setRange(offset, offset + ctx.length, ctx);
   offset += ctx.length;
   out.setRange(offset, offset + hash.length, hash);
   return out;
 }
+
+/// Constructs the domain-separated composite message representative `M'`:
+/// `Prefix || Label || uint8(ctx.length) || ctx || SHA-512(message)`.
+Uint8List buildMldsa44Ed25519MessageRepresentative(
+  Uint8List message, [
+  Uint8List? context,
+]) =>
+    buildMldsaCompositeMessageRepresentative(
+      _mldsa44Ed25519CompositeLabelBytes,
+      message,
+      context,
+    );
 
 class SSHMldsa44Ed25519PublicKey implements SSHHostKey {
   static const type = 'ssh-mldsa44-ed25519';
@@ -139,7 +155,16 @@ class SSHMldsa44Ed25519PublicKey implements SSHHostKey {
   ///
   /// Fails closed (`false`) if no ML-DSA-44 backend is installed or if either
   /// component signature is invalid.
-  bool verify(Uint8List message, SSHMldsa44Ed25519Signature signature) {
+  bool verify(Uint8List message, SSHMldsa44Ed25519Signature signature) =>
+      verifyWithBackend(message, signature, sshCryptoBackend);
+
+  /// Verifies both halves over `M'` using [backend] (pinned per transport)
+  /// rather than the global [sshCryptoBackend].
+  bool verifyWithBackend(
+    Uint8List message,
+    SSHMldsa44Ed25519Signature signature,
+    SSHCryptoBackend? backend,
+  ) {
     if (signature.signature.length != mldsa44Ed25519SignatureLength) {
       return false;
     }
@@ -155,7 +180,7 @@ class SSHMldsa44Ed25519PublicKey implements SSHHostKey {
       mldsa44Ed25519SignatureLength,
     );
 
-    final mldsaOk = sshCryptoBackend?.mlDsa44Verify(
+    final mldsaOk = backend?.mlDsa44Verify(
       mldsa44PublicKey,
       mPrime,
       mldsa44Ed25519CompositeLabel,
@@ -166,9 +191,10 @@ class SSHMldsa44Ed25519PublicKey implements SSHHostKey {
     }
 
     try {
-      return SSHEd25519PublicKey(ed25519PublicKey).verify(
+      return SSHEd25519PublicKey(ed25519PublicKey).verifyWithBackend(
         mPrime,
         SSHEd25519Signature(ed25519Sig),
+        backend,
       );
     } catch (_) {
       return false;

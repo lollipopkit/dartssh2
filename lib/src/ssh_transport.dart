@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:dartssh2/src/hostkey/hostkey_cert.dart';
 import 'package:dartssh2/src/hostkey/hostkey_ecdsa.dart';
 import 'package:dartssh2/src/hostkey/hostkey_mldsa44_ed25519.dart';
+import 'package:dartssh2/src/hostkey/hostkey_mldsa87_p384.dart';
 import 'package:dartssh2/src/hostkey/hostkey_rsa.dart';
 import 'package:dartssh2/src/kex/kex_dh.dart';
 import 'package:dartssh2/src/kex/kex_mlkem768_x25519.dart';
@@ -1621,11 +1622,27 @@ class SSHTransport {
       case SSHHostkeyType.ed25519:
         final publicKey = SSHEd25519PublicKey.decode(keyBytes);
         final signature = SSHEd25519Signature.decode(signatureBytes);
-        return publicKey.verify(exchangeHash, signature);
+        return publicKey.verifyWithBackend(
+          exchangeHash,
+          signature,
+          _kexBackend,
+        );
       case SSHHostkeyType.mldsa44Ed25519:
         final publicKey = SSHMldsa44Ed25519PublicKey.decode(keyBytes);
         final signature = SSHMldsa44Ed25519Signature.decode(signatureBytes);
-        return publicKey.verify(exchangeHash, signature);
+        return publicKey.verifyWithBackend(
+          exchangeHash,
+          signature,
+          _kexBackend,
+        );
+      case SSHHostkeyType.mldsa87P384:
+        final publicKey = SSHMldsa87P384PublicKey.decode(keyBytes);
+        final signature = SSHMldsa87P384Signature.decode(signatureBytes);
+        return publicKey.verifyWithBackend(
+          exchangeHash,
+          signature,
+          _kexBackend,
+        );
       case SSHHostkeyType.rsaSha1:
       case SSHHostkeyType.rsaSha256:
       case SSHHostkeyType.rsaSha512:
@@ -1637,7 +1654,11 @@ class SSHTransport {
       case SSHHostkeyType.ecdsa521:
         final publicKey = SSHEcdsaPublicKey.decode(keyBytes);
         final signature = SSHEcdsaSignature.decode(signatureBytes);
-        return publicKey.verify(exchangeHash, signature);
+        return publicKey.verifyWithBackend(
+          exchangeHash,
+          signature,
+          _kexBackend,
+        );
       case null:
         throw StateError('No hostkey type negotiated');
       default:
@@ -1659,10 +1680,13 @@ class SSHTransport {
   }
 
   List<SSHHostkeyType> get _supportedHostkeyAlgorithms {
-    final hasMlDsa = _kexBackend?.supportsMlDsa44 ?? false;
+    final hasMlDsa44 = _kexBackend?.supportsMlDsa44 ?? false;
+    final hasMlDsa87 = _kexBackend?.supportsMlDsa87 ?? false;
     return [
       for (final alg in algorithms.hostkey)
-        if (!alg.requiresMlDsa44 || hasMlDsa) alg,
+        if ((!alg.requiresMlDsa44 || hasMlDsa44) &&
+            (!alg.requiresMlDsa87 || hasMlDsa87))
+          alg,
     ];
   }
 
@@ -1841,8 +1865,7 @@ class SSHTransport {
     final detail = switch ((reasonLabel, desc.isEmpty)) {
       (final label?, true) =>
         'Disconnected by peer ($label, code ${message.reasonCode})',
-      (final label?, false)
-          when label.toLowerCase() == desc.toLowerCase() =>
+      (final label?, false) when label.toLowerCase() == desc.toLowerCase() =>
         'Disconnected by peer (code ${message.reasonCode}): $desc',
       (final label?, false) =>
         'Disconnected by peer ($label, code ${message.reasonCode}): $desc',
@@ -2349,7 +2372,10 @@ class SSHTransport {
   ) {
     try {
       if (!trust.trusts(certificate.signatureKey)) return false;
-      certificate.verify(principals: trust.principals);
+      certificate.verifyWithBackend(
+        principals: trust.principals,
+        backend: _kexBackend,
+      );
       return true;
     } catch (e) {
       printDebug?.call(

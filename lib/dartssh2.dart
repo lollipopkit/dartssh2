@@ -12,7 +12,8 @@ export 'src/ssh_hostkey.dart';
 export 'src/hostkey/hostkey_cert.dart' show SSHHostCertificateTrust;
 export 'src/ssh_pem.dart';
 export 'src/ssh_session.dart';
-export 'src/ssh_signer.dart';
+export 'src/ssh_signer.dart'
+    hide isLocalKeyPairSupported, isLocalSignerSupported;
 export 'src/ssh_signal.dart';
 export 'src/ssh_transport.dart' hide SSHTransportTesting;
 export 'src/ssh_userauth.dart';

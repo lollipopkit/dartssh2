@@ -96,10 +96,10 @@ void main() {
           SSHKexType.mlkem768nistp256,
           SSHKexType.sntrup761x25519,
           SSHKexType.sntrup761x25519Openssh,
+          SSHKexType.nistp384,
+          SSHKexType.nistp521,
           SSHKexType.x25519Rfc,
           SSHKexType.x25519,
-          SSHKexType.nistp521,
-          SSHKexType.nistp384,
           SSHKexType.nistp256,
           SSHKexType.dh18Sha512,
           SSHKexType.dh16Sha512,
@@ -112,18 +112,46 @@ void main() {
         equals([
           SSHHostkeyType.mldsa44Ed25519Cert,
           SSHHostkeyType.mldsa44Ed25519,
-          SSHHostkeyType.ed25519Cert,
-          SSHHostkeyType.ed25519,
-          SSHHostkeyType.ecdsa521Cert,
-          SSHHostkeyType.ecdsa521,
+          SSHHostkeyType.mldsa87P384Cert,
+          SSHHostkeyType.mldsa87P384,
           SSHHostkeyType.ecdsa384Cert,
           SSHHostkeyType.ecdsa384,
+          SSHHostkeyType.ecdsa521Cert,
+          SSHHostkeyType.ecdsa521,
+          SSHHostkeyType.ed25519Cert,
+          SSHHostkeyType.ed25519,
           SSHHostkeyType.ecdsa256Cert,
           SSHHostkeyType.ecdsa256,
           SSHHostkeyType.rsaSha512Cert,
           SSHHostkeyType.rsaSha512,
           SSHHostkeyType.rsaSha256Cert,
           SSHHostkeyType.rsaSha256,
+        ]));
+
+    expect(SSHPubkeyType.mldsa87P384.name, 'ssh-mldsa87-p384');
+    expect(SSHPubkeyType.mldsa87P384Cert.name, 'ssh-mldsa87-p384-cert');
+    expect(SSHPubkeyType.mldsa87P384Cert.certified, SSHPubkeyType.mldsa87P384);
+    expect(
+        algorithms.pubkey,
+        equals([
+          SSHPubkeyType.mldsa44Ed25519Cert,
+          SSHPubkeyType.mldsa44Ed25519,
+          SSHPubkeyType.mldsa87P384Cert,
+          SSHPubkeyType.mldsa87P384,
+          SSHPubkeyType.ecdsa384Cert,
+          SSHPubkeyType.ecdsa384,
+          SSHPubkeyType.ecdsa521Cert,
+          SSHPubkeyType.ecdsa521,
+          SSHPubkeyType.ed25519Cert,
+          SSHPubkeyType.ed25519,
+          SSHPubkeyType.ecdsa256Cert,
+          SSHPubkeyType.ecdsa256,
+          SSHPubkeyType.skEd25519Cert,
+          SSHPubkeyType.skEd25519,
+          SSHPubkeyType.skEcdsa256Cert,
+          SSHPubkeyType.skEcdsa256,
+          SSHPubkeyType.rsaSha256Cert,
+          SSHPubkeyType.rsaSha256,
         ]));
 
     expect(
