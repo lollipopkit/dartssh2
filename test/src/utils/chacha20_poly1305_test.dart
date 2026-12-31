@@ -11,7 +11,18 @@ import 'rfc8439_vectors.dart';
 Uint8List _hex(String text) => Uint8List.fromList(hex.decode(text));
 
 void main() {
-  test('ChaCha20 gives the vectors of RFC 8439', () {
+  test('ChaCha20 gives the vectors of RFC 8439 (32-bit counter)', () {
+    for (final (key, nonce, counter, text, result) in chacha20Vectors) {
+      final whole = _hex(nonce);
+      final upper = ByteData.sublistView(whole).getUint32(0, Endian.little);
+      if (upper != 0) continue;
+      final data = text.isEmpty ? Uint8List(64) : _hex(text);
+      chacha20Xor(_hex(key), Uint8List.sublistView(whole, 4), counter, data);
+      expect(hex.encode(data), result);
+    }
+  });
+
+  test('ChaCha20 gives all vectors of RFC 8439 including 64-bit counter', () {
     for (final (key, nonce, counter, text, result) in chacha20Vectors) {
       // The RFC counts blocks in 32 bits and has 96 bits of nonce. Its first
       // word is the upper half of the counter here: the same place in the state.
@@ -26,7 +37,7 @@ void main() {
       );
       expect(hex.encode(data), result);
     }
-  });
+  }, testOn: 'vm');
 
   test('the counter goes on past 32 bits within one packet', () {
     final key = Uint8List.fromList(List.generate(32, (i) => i));
@@ -40,7 +51,7 @@ void main() {
     final start = Uint8List(64);
     chacha20Xor(key, nonce, 0, start);
     expect(second, isNot(start));
-  });
+  }, testOn: 'vm');
 
   test('Poly1305 gives the vectors of RFC 8439', () {
     for (final (key, text, tag) in poly1305Vectors) {
@@ -87,7 +98,24 @@ void main() {
     }
   });
 
-  test('ChaCha20 portable fallback matches RFC 8439 vectors and 64-bit counter',
+  test('ChaCha20 portable fallback matches RFC 8439 32-bit vectors', () {
+    for (final (key, nonce, counter, text, result) in chacha20Vectors) {
+      final whole = _hex(nonce);
+      final upper = ByteData.sublistView(whole).getUint32(0, Endian.little);
+      if (upper != 0) continue;
+      final data = text.isEmpty ? Uint8List(64) : _hex(text);
+      chacha20XorPortable(
+        _hex(key),
+        Uint8List.sublistView(whole, 4),
+        counter,
+        data,
+      );
+      expect(hex.encode(data), result);
+    }
+  });
+
+  test(
+      'ChaCha20 portable fallback matches all RFC 8439 vectors and 64-bit counters (including bit 63 set)',
       () {
     for (final (key, nonce, counter, text, result) in chacha20Vectors) {
       final whole = _hex(nonce);
@@ -104,12 +132,18 @@ void main() {
 
     final key = Uint8List.fromList(List.generate(32, (i) => i));
     final nonce = Uint8List(8);
-    final fast = Uint8List(128);
-    final portable = Uint8List(128);
-    chacha20Xor(key, nonce, 0xffffffff, fast);
-    chacha20XorPortable(key, nonce, 0xffffffff, portable);
-    expect(portable, fast);
-  });
+    for (final counter in [
+      0xffffffff,
+      (0x80000000 << 32) | 1,
+      (0xffffffff << 32) | 1,
+    ]) {
+      final fast = Uint8List(128);
+      final portable = Uint8List(128);
+      chacha20Xor(key, nonce, counter, fast);
+      chacha20XorPortable(key, nonce, counter, portable);
+      expect(portable, fast, reason: 'counter $counter');
+    }
+  }, testOn: 'vm');
 
   test('Poly1305 portable fallback matches RFC 8439 vectors and fast path', () {
     for (final (key, text, tag) in poly1305Vectors) {

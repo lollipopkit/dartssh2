@@ -164,6 +164,7 @@ void chacha20Xor(Uint8List key, Uint8List nonce, int counter, Uint8List data) {
       data[at + i] ^= stream[i];
     }
   }
+  words.fillRange(0, 16, 0);
 }
 
 /// The tag of Poly1305 (RFC 8439) for [data] under the one-time [key].
@@ -290,7 +291,9 @@ void chacha20XorPortable(
   final streamData = ByteData.sublistView(stream);
 
   var low = counter & _mask32;
-  var high = (counter ~/ 0x100000000) & _mask32;
+  // (counter - low) is an exact multiple of 2^32, avoiding truncation-toward-zero
+  // errors when bit 63 is set on 64-bit big-endian VMs.
+  var high = ((counter - low) ~/ 0x100000000) & _mask32;
   for (var at = 0; at < data.length; at += 64) {
     var a0 = 0x61707865, a1 = 0x3320646e, a2 = 0x79622d32, a3 = 0x6b206574;
     var b0 = k0, b1 = k1, b2 = k2, b3 = k3;
@@ -421,6 +424,7 @@ void chacha20XorPortable(
       high = (high + 1) & _mask32;
     }
   }
+  stream.fillRange(0, 64, 0);
 }
 
 final _poly1305P = (BigInt.one << 130) - BigInt.from(5);

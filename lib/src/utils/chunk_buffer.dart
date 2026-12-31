@@ -155,7 +155,7 @@ class ChunkBuffer {
     if (start < 0 || start > this.length) {
       throw RangeError.range(start, 0, this.length, 'start');
     }
-    if (length < 0 || start + length > this.length) {
+    if (length < 0 || length > this.length - start) {
       throw RangeError.range(length, 0, this.length - start, 'length');
     }
     final from = _start + start;

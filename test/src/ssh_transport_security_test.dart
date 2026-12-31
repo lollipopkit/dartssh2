@@ -1013,6 +1013,14 @@ void main() {
       final truncated = SSHMessageReader(Uint8List.fromList([0, 0, 0, 10, 1]));
       expect(() => truncated.readString(), throwsA(isA<SSHPacketError>()));
 
+      // Overflow-safe length check at non-zero offset.
+      final nonZeroOffsetReader = SSHMessageReader(Uint8List.fromList([1, 2]))
+        ..skip(1);
+      expect(
+        () => nonZeroOffsetReader.readBytes(0x7fffffffffffffff),
+        throwsA(isA<SSHPacketError>()),
+      );
+
       // Empty name-list decodes to empty list, not [''].
       final emptyListReader =
           SSHMessageReader(Uint8List.fromList([0, 0, 0, 0]));
@@ -1021,6 +1029,26 @@ void main() {
       // RFC 4251 §5: mpint zero encodes as 4 zero length bytes (empty string).
       final writer = SSHMessageWriter()..writeMpint(BigInt.zero);
       expect(writer.takeBytes(), Uint8List.fromList([0, 0, 0, 0]));
+    });
+
+    test(
+        'hasConfidentiality and hasIntegrityProtection handle asymmetric cipher suites',
+        () {
+      final transport = SSHTransport(_CaptureSocket())
+        ..receivedVersion('SSH-2.0-test')
+        ..kexType = SSHKexType.x25519Rfc
+        ..sharedSecret = BigInt.from(7)
+        ..exchangeHash = Uint8List.fromList(List.filled(32, 1))
+        ..sessionId = Uint8List.fromList(List.filled(32, 2))
+        ..clientCipherType = SSHCipherType.chacha20poly1305
+        ..serverCipherType = SSHCipherType.aes256ctr
+        ..serverMacType = SSHMacType.hmacSha256
+        ..applyLocalKeys()
+        ..applyRemoteKeys();
+      addTearDown(transport.close);
+
+      expect(transport.hasConfidentiality, isTrue);
+      expect(transport.hasIntegrityProtection, isTrue);
     });
 
     test('packet lengths under 5 are rejected as SSHPacketError', () async {

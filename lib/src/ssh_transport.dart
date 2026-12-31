@@ -528,6 +528,7 @@ class SSHTransport {
 
     if (!_kexInProgress &&
         _encryptCipher != null &&
+        (_localCipherType?.name.endsWith('-cbc') ?? false) &&
         data.isNotEmpty &&
         data[0] != SSH_Message_Ignore.messageId &&
         data[0] != SSH_Message_NewKeys.messageId &&
@@ -1086,17 +1087,17 @@ class SSHTransport {
       final packetLength = SSHPacket.readPacketLength(_decryptBuffer.data);
       _verifyPacketLength(packetLength);
 
-      if (_buffer.length + _decryptBuffer.length <
-          4 + packetLength + macLength) {
-        return null;
-      }
-
       // SSH requires the encrypted portion to be a whole number of blocks.
       if ((4 + packetLength) % blockSize != 0) {
         throw SSHPacketError(
           'Encrypted packet length ${4 + packetLength} is not a multiple of '
           'block size $blockSize',
         );
+      }
+
+      if (_buffer.length + _decryptBuffer.length <
+          4 + packetLength + macLength) {
+        return null;
       }
 
       final remaining = 4 + packetLength - _decryptBuffer.length;
