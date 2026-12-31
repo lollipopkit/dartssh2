@@ -496,11 +496,21 @@ void main() {
       expect(reply[1], 0x00);
 
       // Remote sends a reply and EOF while client still sends data afterwards.
+      final received = <int>[];
+      final clientDone = Completer<void>();
+      final clientSub = incoming.listen(
+        received.addAll,
+        onDone: clientDone.complete,
+        onError: clientDone.completeError,
+        cancelOnError: true,
+      );
+      addTearDown(clientSub.cancel);
+
       dialed.pushFromRemote(utf8.encode('banner'));
       dialed.pushRemoteEof();
 
-      final fromRemote = await _readAtLeast(incoming, 6);
-      expect(utf8.decode(fromRemote), 'banner');
+      await clientDone.future.timeout(const Duration(seconds: 1));
+      expect(utf8.decode(received), 'banner');
 
       client.add(utf8.encode('after-remote-eof'));
       await client.close();

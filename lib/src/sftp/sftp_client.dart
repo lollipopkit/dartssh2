@@ -33,6 +33,11 @@ const _kDownloadMaxPendingRequests = 64;
 // Matches SFTP_MAX_MSG_LENGTH in OpenSSH. The four-byte length prefix is not
 // included in this limit.
 const _kMaxPacketLength = 256 * 1024;
+// SSH_FXP_DATA overhead: 1 (type) + 4 (requestId) + 4 (data length).
+const _kMaxReadChunkSize = _kMaxPacketLength - 9;
+// SSH_FXP_WRITE fixed overhead (excluding handle bytes):
+// 1 (type) + 4 (requestId) + 4 (handle len) + 8 (offset) + 4 (data len).
+const _kWritePacketFixedOverhead = 21;
 
 class SftpClient {
   final SSHChannel _channel;
@@ -652,6 +657,11 @@ class SftpFile {
 
   bool get isClosed => _isClosed;
 
+  /// Maximum payload size of a single SFTP `WRITE` packet for this file handle
+  /// without exceeding the 256 KiB SFTP packet size limit.
+  int get maxWriteChunkSize =>
+      _kMaxPacketLength - _kWritePacketFixedOverhead - _handle.length;
+
   Future<void> close() async {
     if (_isClosed) return;
     _isClosed = true;
@@ -695,6 +705,7 @@ class SftpFile {
         'must be positive',
       );
     }
+    final clampedChunkSize = min(chunkSize, _kMaxReadChunkSize);
 
     // Get the file size if not specified.
     if (length == null) {
@@ -706,7 +717,7 @@ class SftpFile {
       }
 
       if (_isUnsized(fileStat)) {
-        yield* _readToEnd(offset, onProgress, chunkSize);
+        yield* _readToEnd(offset, onProgress, clampedChunkSize);
         return;
       }
 
@@ -727,7 +738,7 @@ class SftpFile {
     var nextOutputOffset = offset;
     var pendingReadCount = 0;
     var activeReadLimit = 1;
-    var effectiveChunkSize = chunkSize;
+    var effectiveChunkSize = clampedChunkSize;
     var outputEnded = false;
     Object? pendingError;
     StackTrace? pendingStackTrace;
@@ -958,6 +969,7 @@ class SftpFile {
         'must be positive',
       );
     }
+    final clampedChunkSize = min(chunkSize, _kMaxReadChunkSize);
 
     // The size of a file is what it says it has; one of `/sys` says more.
     final exact = length != null;
@@ -969,7 +981,8 @@ class SftpFile {
       }
       if (_isUnsized(fileStat)) {
         var at = offset;
-        await for (final chunk in _readToEnd(offset, onProgress, chunkSize)) {
+        await for (final chunk
+            in _readToEnd(offset, onProgress, clampedChunkSize)) {
           await destination.setPosition(at);
           await destination.writeFrom(chunk);
           at += chunk.length;
@@ -992,7 +1005,7 @@ class SftpFile {
     var bytesWritten = 0;
     var pendingReadCount = 0;
     var activeReadLimit = 1;
-    var effectiveChunkSize = chunkSize;
+    var effectiveChunkSize = clampedChunkSize;
     Object? pendingError;
     StackTrace? pendingStackTrace;
     Completer<void>? completionSignal;
@@ -1182,15 +1195,15 @@ class SftpFile {
     @Deprecated('Use maxPendingRequests instead') int? maxPendingWrites,
   }) async {
     _mustNotBeClosed();
-    final effectiveChunkSize = chunkSize ?? defaultChunkSize;
+    final requestedChunkSize = chunkSize ?? defaultChunkSize;
     final effectiveMaxPending =
         maxPendingRequests ?? maxPendingWrites ?? defaultMaxPendingRequests;
     if (offset < 0) {
       throw ArgumentError.value(offset, 'offset', 'must not be negative');
     }
-    if (effectiveChunkSize <= 0) {
+    if (requestedChunkSize <= 0) {
       throw ArgumentError.value(
-        effectiveChunkSize,
+        requestedChunkSize,
         'chunkSize',
         'must be positive',
       );
@@ -1202,6 +1215,11 @@ class SftpFile {
         'must be positive',
       );
     }
+    final maxChunk = maxWriteChunkSize;
+    if (maxChunk <= 0) {
+      throw SftpError('SFTP file handle is too large to write');
+    }
+    final effectiveChunkSize = min(requestedChunkSize, maxChunk);
 
     var bytesScheduled = 0;
     var nextWriteId = 0;

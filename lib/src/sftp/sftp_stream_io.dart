@@ -1,8 +1,9 @@
 import 'dart:async';
-import 'dart:math' show max;
+import 'dart:math' show max, min;
 import 'dart:typed_data';
 
 import 'package:dartssh2/src/sftp/sftp_client.dart';
+import 'package:dartssh2/src/sftp/sftp_errors.dart';
 import 'package:dartssh2/src/utils/stream.dart';
 
 /// The default amount of data to send in a single SFTP packet.
@@ -58,9 +59,9 @@ class SftpFileWriter with DoneFuture {
     int chunkSize = defaultChunkSize,
     int? maxPendingRequests,
     @Deprecated('Use maxPendingRequests instead') int? maxBytesOnTheWire,
-  })  : _chunkSize = chunkSize,
+  })  : _chunkSize = _resolveChunkSize(file, chunkSize),
         _maxPendingRequests = _resolveMaxPendingRequests(
-          chunkSize: chunkSize,
+          chunkSize: _resolveChunkSize(file, chunkSize),
           maxPendingRequests: maxPendingRequests,
           maxBytesOnTheWire: maxBytesOnTheWire,
         ) {
@@ -75,6 +76,17 @@ class SftpFileWriter with DoneFuture {
           onError: _handleSourceError,
           onDone: _handleLocalDone,
         );
+  }
+
+  static int _resolveChunkSize(SftpFile file, int chunkSize) {
+    if (chunkSize <= 0) {
+      throw ArgumentError.value(chunkSize, 'chunkSize', 'must be positive');
+    }
+    final maxChunk = file.maxWriteChunkSize;
+    if (maxChunk <= 0) {
+      throw SftpError('SFTP file handle is too large to write');
+    }
+    return min(chunkSize, maxChunk);
   }
 
   static int _resolveMaxPendingRequests({

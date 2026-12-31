@@ -113,6 +113,12 @@ class SSHChannelController {
   /// true if we have sent an close message to the remote side.
   var _hasSentClose = false;
 
+  /// true once [_localStreamConsumer] has been drained to EOF by [_uploadLoop].
+  var _localDrained = false;
+
+  /// true once [_localStreamConsumer] has been cancelled by [close] or [destroy].
+  var _localConsumerCancelled = false;
+
   final _done = Completer<void>();
 
   final _flushBarriers = <Completer<void>>{};
@@ -266,7 +272,8 @@ class SSHChannelController {
   Future<void> close() async {
     if (_done.isCompleted) return;
 
-    _failFlushBarriers(StateError('Channel closed before flush completed'));
+    _localConsumerCancelled = true;
+    _failFlushBarriers(SSHStateError('Channel closed before flush completed'));
     _localStreamConsumer.cancel();
     _sendEOFIfNeeded();
 
@@ -284,8 +291,9 @@ class SSHChannelController {
   /// received.
   void destroy([Object? error, StackTrace? stackTrace]) {
     if (_done.isCompleted) return;
+    _localConsumerCancelled = true;
     _failFlushBarriers(
-      error ?? StateError('Channel destroyed before flush completed'),
+      error ?? SSHStateError('Channel destroyed before flush completed'),
       stackTrace,
     );
     _remoteStream.close();
@@ -491,6 +499,14 @@ class SSHChannelController {
       }
 
       if (data == null) {
+        _localDrained = true;
+        final barriers = _flushBarriers.toList(growable: false);
+        _flushBarriers.clear();
+        for (final barrier in barriers) {
+          if (!barrier.isCompleted) {
+            barrier.complete();
+          }
+        }
         _sendEOFIfNeeded();
 
         if (_remoteStream.isClosed) {
@@ -545,7 +561,19 @@ class SSHChannelController {
   /// Completes once what was added so far has gone out, as the remote window
   /// takes it.
   Future<void> sent() async {
-    if (_done.isCompleted || _localStream.isClosed) return;
+    _terminalState.throwIfTerminated();
+    if (_localConsumerCancelled) {
+      throw SSHStateError('Channel closed before flush completed');
+    }
+    if (_done.isCompleted) return;
+    if (_localStream.isClosed) {
+      if (_localDrained) return;
+      final barrier = Completer<void>();
+      _flushBarriers.add(barrier);
+      _uploadLoop.activate();
+      await barrier.future;
+      return;
+    }
     final barrier = Completer<void>();
     _flushBarriers.add(barrier);
     try {

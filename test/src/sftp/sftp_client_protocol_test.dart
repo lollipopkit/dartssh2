@@ -1497,6 +1497,75 @@ void main() {
       expect(utf8.decode(bytes), 'ABCDEFG');
       harness.dispose();
     });
+
+    test(
+        'caps oversized transfer chunk sizes to stay within 256 KiB SFTP limit',
+        () async {
+      const limit = 256 * 1024;
+      final handle = Uint8List.fromList([1, 2, 3, 4]);
+      final maxRead = limit - 9;
+      final maxWrite = limit - 21 - handle.length;
+
+      final harness = _SftpHarness();
+      await harness.nextOutgoingPacket();
+      harness.sendResponsePacket(SftpVersionPacket(3));
+      await harness.client.handshake;
+
+      final fileFuture = harness.client.open('/tmp/big');
+      final open = SftpOpenPacket.decode(await harness.nextOutgoingPacket());
+      harness.sendResponsePacket(SftpHandlePacket(open.requestId, handle));
+      final file = await fileFuture;
+
+      // Oversized read chunkSize is capped at _kMaxPacketLength - 9.
+      final readLengths = <int>[];
+      final readSub = harness.outgoingPackets.listen((payload) {
+        if (payload[0] != SftpReadPacket.packetType) return;
+        final read = SftpReadPacket.decode(payload);
+        readLengths.add(read.length);
+        harness.sendResponsePacket(
+          SftpDataPacket(read.requestId, Uint8List(read.length)),
+        );
+      });
+      final totalRead = maxRead + 100;
+      final got = await file
+          .read(length: totalRead, chunkSize: 512 * 1024)
+          .fold<int>(0, (acc, c) => acc + c.length);
+      expect(got, totalRead);
+      expect(readLengths, [maxRead, 100]);
+      await readSub.cancel();
+
+      // Oversized writeBytes and SftpFileWriter chunkSize is capped at
+      // _kMaxPacketLength - 21 - handle.length.
+      final writeLengths = <int>[];
+      final writeSub = harness.outgoingPackets.listen((payload) {
+        if (payload[0] != SftpWritePacket.packetType) return;
+        final write = SftpWritePacket.decode(payload);
+        writeLengths.add(write.data.length);
+        harness.sendResponsePacket(
+          SftpStatusPacket(
+            requestId: write.requestId,
+            code: SftpStatusCode.ok,
+            message: 'ok',
+          ),
+        );
+      });
+
+      final bigPayload = Uint8List(maxWrite + 50);
+      await file.writeBytes(bigPayload, chunkSize: 512 * 1024);
+      expect(writeLengths, [maxWrite, 50]);
+
+      writeLengths.clear();
+      final writer = file.write(
+        Stream.value(bigPayload),
+        chunkSize: 512 * 1024,
+      );
+      await writer.done;
+      expect(writeLengths, [maxWrite, 50]);
+      expect(writer.progress, bigPayload.length);
+
+      await writeSub.cancel();
+      harness.dispose();
+    });
   });
 }
 

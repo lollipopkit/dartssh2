@@ -210,5 +210,75 @@ void main() {
       expect(
           () => controller.sendSignal('TERM'), throwsA(isA<SSHStateError>()));
     });
+
+    test('sent() waits for queued data to drain even after sink is closed',
+        () async {
+      final sentData = <int>[];
+      final controller = SSHChannelController(
+        localId: 1,
+        localMaximumPacketSize: 1024,
+        localInitialWindowSize: 1024,
+        remoteId: 2,
+        remoteMaximumPacketSize: 1024,
+        remoteInitialWindowSize: 0,
+        sendMessage: (msg) {
+          if (msg is SSH_Message_Channel_Data) {
+            sentData.addAll(msg.data);
+          }
+        },
+      );
+
+      controller.channel.sink
+          .add(SSHChannelData(Uint8List.fromList([1, 2, 3])));
+      // Calling sink.close() marks the stream closed synchronously while the
+      // returned future waits for the consumer to drain buffered data.
+      final sinkClose = controller.channel.sink.close();
+
+      var sentCompleted = false;
+      final sentFuture = controller.sent().then((_) => sentCompleted = true);
+      await pumpEventQueue();
+      // Window is 0: data has not left yet, so sent() must NOT return early.
+      expect(sentCompleted, isFalse);
+      expect(sentData, isEmpty);
+
+      controller.handleMessage(
+        SSH_Message_Channel_Window_Adjust(recipientChannel: 1, bytesToAdd: 16),
+      );
+      await sentFuture.timeout(const Duration(seconds: 1));
+      await sinkClose.timeout(const Duration(seconds: 1));
+      expect(sentCompleted, isTrue);
+      expect(sentData, [1, 2, 3]);
+
+      // Subsequent sent() after drain returns immediately.
+      await expectLater(controller.sent(), completes);
+      controller.destroy();
+    });
+
+    test('sent() after sink close fails with terminal error if destroyed first',
+        () async {
+      final controller = SSHChannelController(
+        localId: 1,
+        localMaximumPacketSize: 1024,
+        localInitialWindowSize: 1024,
+        remoteId: 2,
+        remoteMaximumPacketSize: 1024,
+        remoteInitialWindowSize: 0,
+        sendMessage: (_) {},
+      );
+
+      controller.channel.sink.add(SSHChannelData(Uint8List.fromList([9])));
+      final sinkClose = controller.channel.sink.close();
+
+      final sentFuture = controller.sent();
+      final flushFuture = controller.flush();
+      await pumpEventQueue();
+
+      final terminalError = SSHStateError('transport dropped');
+      controller.destroy(terminalError);
+
+      await expectLater(sentFuture, throwsA(same(terminalError)));
+      await expectLater(flushFuture, throwsA(same(terminalError)));
+      await sinkClose.timeout(const Duration(seconds: 1));
+    });
   });
 }
