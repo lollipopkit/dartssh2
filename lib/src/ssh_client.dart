@@ -367,7 +367,11 @@ class SSHClient {
     );
 
     if (hostbasedIdentities != null) {
-      _hostbasedKeyPairsLeft.addAll(hostbasedIdentities!);
+      for (final key in hostbasedIdentities!) {
+        if (isLocalKeyPairSupported(key, sshCryptoBackend)) {
+          _hostbasedKeyPairsLeft.add(key);
+        }
+      }
     }
 
     _startHandshakeTimer();
@@ -2014,8 +2018,7 @@ class SSHClient {
     }
 
     void enqueueKeyPair(SSHKeyPair key) {
-      if (key is OpenSSHMldsa44Ed25519KeyPair &&
-          !(sshCryptoBackend?.supportsMlDsa44 ?? false)) {
+      if (!isLocalKeyPairSupported(key, sshCryptoBackend)) {
         return;
       }
       final candidates = <SSHSigner>[];
@@ -2089,6 +2092,9 @@ class SSHClient {
       if (signer is SSHAgentIdentity) {
         flushCustomGroups();
         enqueueAgentIdentity(signer);
+        continue;
+      }
+      if (!isLocalSignerSupported(signer, sshCryptoBackend)) {
         continue;
       }
       var matchedIndex = -1;
@@ -2170,8 +2176,7 @@ class SSHClient {
       _authMethodsLeft.add(SSHAuthMethod.keyboardInteractive);
     }
 
-    if (hostbasedIdentities != null &&
-        hostbasedIdentities!.isNotEmpty &&
+    if (_hostbasedKeyPairsLeft.isNotEmpty &&
         hostName != null &&
         userNameOnClientHost != null) {
       _authMethodsLeft.add(SSHAuthMethod.hostbased);

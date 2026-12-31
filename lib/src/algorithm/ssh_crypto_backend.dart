@@ -272,6 +272,39 @@ abstract class SSHCryptoBackend {
     Uint8List signature,
   ) =>
       null;
+
+  /// Whether this backend implements ML-DSA-87 (FIPS 204).
+  ///
+  /// Checked before advertising `ssh-mldsa87-p384` and
+  /// `ssh-mldsa87-p384-cert` in `KEXINIT`.
+  bool get supportsMlDsa87 => false;
+
+  /// Derives the 2592-byte ML-DSA-87 verifying key from a 32-byte [seed]
+  /// (FIPS 204 `ML-DSA.KeyGen_internal`), or `null` when unsupported.
+  Uint8List? mlDsa87PublicKeyFromSeed(Uint8List seed) => null;
+
+  /// Signs [message] with [context] under FIPS 204 ML-DSA-87 using the key
+  /// expanded from 32-byte [seed], returning the 4627-byte signature, or
+  /// `null` when unsupported.
+  Uint8List? mlDsa87Sign(
+    Uint8List seed,
+    Uint8List message,
+    Uint8List context,
+  ) =>
+      null;
+
+  /// Whether [signature] (4627 bytes) is a valid FIPS 204 ML-DSA-87 signature
+  /// over [message] with [context] under [publicKey] (2592 bytes), or `null`
+  /// when unsupported.
+  ///
+  /// Three-valued for the same reason as [ed25519Verify].
+  bool? mlDsa87Verify(
+    Uint8List publicKey,
+    Uint8List message,
+    Uint8List context,
+    Uint8List signature,
+  ) =>
+      null;
 }
 
 /// The backend in force, or `null` for pointycastle throughout.

@@ -1,7 +1,31 @@
 import 'dart:typed_data';
 
+import 'package:dartssh2/src/algorithm/ssh_crypto_backend.dart';
 import 'package:dartssh2/src/hostkey/hostkey_rsa.dart';
 import 'package:dartssh2/src/ssh_key_pair.dart';
+
+/// Whether a local [SSHKeyPair] can sign with [backend].
+bool isLocalKeyPairSupported(SSHKeyPair key, SSHCryptoBackend? backend) {
+  if (key is OpenSSHMldsa44Ed25519KeyPair) {
+    return backend?.supportsMlDsa44 ?? false;
+  }
+  if (key is OpenSSHMldsa87P384KeyPair) {
+    return backend?.supportsMlDsa87 ?? false;
+  }
+  return true;
+}
+
+/// Whether [signer] is supported by [backend].
+///
+/// Only gates local key-pair signers created by [SSHKeyPairSigner]; external
+/// signers (such as `SSHAgentIdentity` or custom hardware/HSM signers) perform
+/// signing outside this process and are always left enabled.
+bool isLocalSignerSupported(SSHSigner signer, SSHCryptoBackend? backend) {
+  if (signer is _KeyPairSigner) {
+    return isLocalKeyPairSupported(signer._keyPair, backend);
+  }
+  return true;
+}
 
 /// One key `publickey` authentication can offer, wherever its private half is
 /// held: in this process ([SSHKeyPair.signer]) or in an agent

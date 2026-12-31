@@ -6,6 +6,7 @@ import 'package:dartssh2/dartssh2.dart';
 import 'package:dartssh2/src/hostkey/hostkey_cert.dart';
 import 'package:dartssh2/src/hostkey/hostkey_ed25519.dart';
 import 'package:dartssh2/src/hostkey/hostkey_mldsa44_ed25519.dart';
+import 'package:dartssh2/src/hostkey/hostkey_mldsa87_p384.dart';
 import 'package:dartssh2/src/kex/kex_dh.dart';
 import 'package:dartssh2/src/kex/kex_mlkem768_x25519.dart';
 import 'package:dartssh2/src/kex/kex_mlkem_nist.dart';
@@ -14,6 +15,8 @@ import 'package:dartssh2/src/kex/kex_sntrup761_x25519.dart';
 import 'package:dartssh2/src/kex/kex_x25519.dart';
 import 'package:dartssh2/src/message/base.dart';
 import 'package:dartssh2/src/ssh_kex_utils.dart';
+import 'package:dartssh2/src/ssh_signer.dart'
+    show isLocalKeyPairSupported, isLocalSignerSupported;
 import 'package:dartssh2/src/ssh_transport.dart';
 import 'package:pinenacl/ed25519.dart' as ed25519;
 import 'package:pointycastle/digests/sha256.dart';
@@ -27,12 +30,13 @@ import 'package:test/test.dart';
 /// ML-DSA-44 with exact FIPS 203 / FIPS 204 wire sizes, so protocol framing,
 /// domain separation, capability gating, fail-closed verification, and re-key
 /// behavior are tested independently of any native library.
-final class _MockPqcBackend extends SSHCryptoBackend {
+base class _MockPqcBackend extends SSHCryptoBackend {
   _MockPqcBackend({
     this.enableMlKem = true,
     this.enableMlKem1024 = true,
     this.enableSntrup761 = true,
     this.enableMlDsa = true,
+    this.enableMlDsa87 = true,
     this.forceMlDsaVerifyResult,
     this.overrideX25519Secret,
     this.overrideEcdhSecret,
@@ -42,6 +46,7 @@ final class _MockPqcBackend extends SSHCryptoBackend {
   final bool enableMlKem1024;
   final bool enableSntrup761;
   final bool enableMlDsa;
+  final bool enableMlDsa87;
   final bool? forceMlDsaVerifyResult;
   final Uint8List? overrideX25519Secret;
   final Uint8List? overrideEcdhSecret;
@@ -245,6 +250,49 @@ final class _MockPqcBackend extends SSHCryptoBackend {
     }
     return true;
   }
+
+  @override
+  bool get supportsMlDsa87 => enableMlDsa87;
+
+  @override
+  Uint8List? mlDsa87PublicKeyFromSeed(Uint8List seed) {
+    if (!enableMlDsa87) return null;
+    return _expand(mldsa87PublicKeyLength, 0x20, [seed]);
+  }
+
+  @override
+  Uint8List? mlDsa87Sign(
+    Uint8List seed,
+    Uint8List message,
+    Uint8List context,
+  ) {
+    if (!enableMlDsa87) return null;
+    lastSignContext = Uint8List.fromList(context);
+    final pk = mlDsa87PublicKeyFromSeed(seed)!;
+    return _expand(mldsa87SignatureLength, 0x21, [pk, context, message]);
+  }
+
+  @override
+  bool? mlDsa87Verify(
+    Uint8List publicKey,
+    Uint8List message,
+    Uint8List context,
+    Uint8List signature,
+  ) {
+    if (!enableMlDsa87) return null;
+    lastVerifyContext = Uint8List.fromList(context);
+    if (forceMlDsaVerifyResult != null) return forceMlDsaVerifyResult;
+    if (publicKey.length != mldsa87PublicKeyLength ||
+        signature.length != mldsa87SignatureLength) {
+      return false;
+    }
+    final expected =
+        _expand(mldsa87SignatureLength, 0x21, [publicKey, context, message]);
+    for (var i = 0; i < expected.length; i++) {
+      if (expected[i] != signature[i]) return false;
+    }
+    return true;
+  }
 }
 
 class _NullSocket implements SSHSocket {
@@ -293,6 +341,39 @@ Uint8List _mldsaHostCert({
     ..writeUint64(1) // serial
     ..writeUint32(SSHHostCertificate.hostType)
     ..writeUtf8('pq-host')
+    ..writeString(principalList.takeBytes())
+    ..writeUint64(0)
+    ..writeUint32(0xFFFFFFFF)
+    ..writeUint32(0xFFFFFFFF)
+    ..writeString(Uint8List(0))
+    ..writeString(Uint8List(0))
+    ..writeString(Uint8List(0))
+    ..writeString(caPublicKey);
+  final signed = writer.takeBytes();
+  return (SSHMessageWriter()
+        ..writeBytes(signed)
+        ..writeString(signCa(signed)))
+      .takeBytes();
+}
+
+Uint8List _mldsa87HostCert({
+  required OpenSSHMldsa87P384KeyPair host,
+  required Uint8List caPublicKey,
+  required Uint8List Function(Uint8List signed) signCa,
+  List<String> principals = const ['example.test'],
+}) {
+  final principalList = SSHMessageWriter();
+  for (final name in principals) {
+    principalList.writeUtf8(name);
+  }
+  final pub = host.toPublicKey() as SSHMldsa87P384PublicKey;
+  final writer = SSHMessageWriter()
+    ..writeUtf8('ssh-mldsa87-p384-cert')
+    ..writeString(Uint8List(32)) // nonce
+    ..writeString(pub.compositePublicKey)
+    ..writeUint64(1) // serial
+    ..writeUint32(SSHHostCertificate.hostType)
+    ..writeUtf8('pq-host-87')
     ..writeString(principalList.takeBytes())
     ..writeUint64(0)
     ..writeUint32(0xFFFFFFFF)
@@ -1281,4 +1362,558 @@ void main() {
       }
     });
   });
+
+  group('ssh-mldsa87-p384', () {
+    test('builds OpenSSH 10.7 composite M prime with P-384 label', () {
+      final msg = Uint8List.fromList(utf8.encode('hello mldsa87-p384'));
+      final mPrime = buildMldsa87P384MessageRepresentative(msg);
+      final expectedHash = SHA512Digest().process(msg);
+      final expected = Uint8List.fromList([
+        ...ascii.encode('CompositeAlgorithmSignatures2025'),
+        ...ascii.encode('COMPSIG-MLDSA87-ECDSA-P384-SHA512'),
+        0, // empty ctx
+        ...expectedHash,
+      ]);
+      expect(mPrime, equals(expected));
+    });
+
+    test('generates, signs, verifies, and round-trips plain & encrypted PEM',
+        () {
+      final backend = _MockPqcBackend();
+      sshCryptoBackend = backend;
+
+      final kp = OpenSSHMldsa87P384KeyPair.generate(comment: 'pq87@test');
+      expect(kp.mldsa87PublicKey.length, mldsa87PublicKeyLength);
+      expect(kp.p384PublicKey.length, p384UncompressedPointLength);
+      expect(kp.p384PublicKey[0], 0x04);
+      expect(kp.mldsa87Seed.length, mldsa87SeedLength);
+
+      final pub = SSHMldsa87P384PublicKey.decode(kp.toPublicKey().encode());
+      expect(
+          pub.compositePublicKey.length, mldsa87P384CompositePublicKeyLength);
+
+      final data = Uint8List.fromList(utf8.encode('ssh-mldsa87-p384 payload'));
+      final sig = kp.sign(data);
+      final decodedSig = SSHMldsa87P384Signature.decode(sig.encode());
+      expect(pub.verify(data, decodedSig), isTrue);
+      expect(backend.lastSignContext, equals(mldsa87P384CompositeLabel));
+      expect(backend.lastVerifyContext, equals(mldsa87P384CompositeLabel));
+
+      final plainPem = kp.toPem();
+      final decodedPlain =
+          SSHKeyPair.fromPem(plainPem).single as OpenSSHMldsa87P384KeyPair;
+      expect(decodedPlain.mldsa87PublicKey, equals(kp.mldsa87PublicKey));
+      expect(decodedPlain.p384PublicKey, equals(kp.p384PublicKey));
+      expect(decodedPlain.mldsa87Seed, equals(kp.mldsa87Seed));
+      expect(decodedPlain.p384D, equals(kp.p384D));
+      expect(decodedPlain.comment, 'pq87@test');
+
+      final encPem = kp.toPem(passphrase: 'correct-horse');
+      expect(SSHKeyPair.isEncryptedPem(encPem), isTrue);
+      final decodedEnc = SSHKeyPair.fromPem(encPem, 'correct-horse').single
+          as OpenSSHMldsa87P384KeyPair;
+      expect(decodedEnc.p384D, equals(kp.p384D));
+      expect(pub.verify(data, decodedEnc.sign(data)), isTrue);
+    });
+
+    test(
+        'fails closed when either ML-DSA-87 or P-384 half is tampered or backend absent',
+        () {
+      sshCryptoBackend = _MockPqcBackend();
+      final kp = OpenSSHMldsa87P384KeyPair.generate();
+      final data = Uint8List.fromList(utf8.encode('verify both halves'));
+      final sig = kp.sign(data);
+      final pub = kp.toPublicKey() as SSHMldsa87P384PublicKey;
+
+      final badMl = Uint8List.fromList(sig.mldsa87Signature)..[0] ^= 0x01;
+      expect(
+        pub.verify(
+          data,
+          SSHMldsa87P384Signature(
+            mldsa87Signature: badMl,
+            r: sig.r,
+            s: sig.s,
+          ),
+        ),
+        isFalse,
+      );
+      expect(
+        pub.verify(
+          data,
+          SSHMldsa87P384Signature(
+            mldsa87Signature: sig.mldsa87Signature,
+            r: sig.r ^ BigInt.one,
+            s: sig.s,
+          ),
+        ),
+        isFalse,
+      );
+
+      sshCryptoBackend = null;
+      expect(pub.verify(data, sig), isFalse);
+      expect(() => kp.sign(data), throwsUnsupportedError);
+    });
+
+    test('rejects invalid P-384 public points and trailing composite bytes',
+        () {
+      sshCryptoBackend = _MockPqcBackend();
+      final kp = OpenSSHMldsa87P384KeyPair.generate();
+      final badPoint = Uint8List.fromList(kp.p384PublicKey)..[96] ^= 0x01;
+      expect(
+        () => SSHMldsa87P384PublicKey(
+          mldsa87PublicKey: kp.mldsa87PublicKey,
+          p384PublicKey: badPoint,
+        ),
+        throwsFormatException,
+      );
+      final pubBlob = kp.toPublicKey().encode();
+      expect(
+        () =>
+            SSHMldsa87P384PublicKey.decode(Uint8List.fromList([...pubBlob, 0])),
+        throwsFormatException,
+      );
+    });
+
+    test(
+        'host cert ssh-mldsa87-p384-cert verifies with Ed25519 and ML-DSA-87 CAs and completes handshake',
+        () async {
+      final backend = _MockPqcBackend();
+      sshCryptoBackend = backend;
+
+      final host = OpenSSHMldsa87P384KeyPair.generate();
+      final pqCa = OpenSSHMldsa87P384KeyPair.generate();
+      final edSeed = Uint8List(32)..[0] = 7;
+      final edCa = OpenSSHEd25519KeyPair(
+        ed25519.SigningKey(seed: edSeed).verifyKey.asTypedList,
+        Uint8List.fromList([
+          ...edSeed,
+          ...ed25519.SigningKey(seed: edSeed).verifyKey.asTypedList,
+        ]),
+        'ca',
+      );
+
+      final certByEd = SSHHostCertificate.decode(_mldsa87HostCert(
+        host: host,
+        caPublicKey: edCa.toPublicKey().encode(),
+        signCa: (signed) => edCa.sign(signed).encode(),
+      ));
+      expect(certByEd.type, 'ssh-mldsa87-p384-cert');
+      certByEd.verify(principals: ['example.test']);
+
+      final certBlob = _mldsa87HostCert(
+        host: host,
+        caPublicKey: pqCa.toPublicKey().encode(),
+        signCa: (signed) => pqCa.sign(signed).encode(),
+      );
+      final certByPq = SSHHostCertificate.decode(certBlob);
+      certByPq.verify(principals: ['example.test']);
+
+      // Reject non-existent `ssh-mldsa87-p384-cert-v01@openssh.com` type.
+      final badType = (SSHMessageWriter()
+            ..writeUtf8('ssh-mldsa87-p384-cert-v01@openssh.com')
+            ..writeString(Uint8List(32)))
+          .takeBytes();
+      expect(
+        () => SSHHostCertificate.decode(badType),
+        throwsA(isA<SSHHostkeyError>()),
+      );
+
+      // Full mlkem1024nistp384-sha384 + ssh-mldsa87-p384-cert handshake.
+      final transport = SSHTransport(
+        _NullSocket(),
+        hostCertificateTrust: SSHHostCertificateTrust(
+          authorities: [pqCa.toPublicKey().encode()],
+          principals: const ['example.test'],
+        ),
+      )..receivedVersion('SSH-2.0-OpenSSH_10.7');
+      final serverKexInit = SSH_Message_KexInit(
+        kexAlgorithms: [SSHKexType.mlkem1024nistp384.name],
+        serverHostKeyAlgorithms: [SSHHostkeyType.mldsa87P384Cert.name],
+        encryptionClientToServer: [SSHCipherType.aes128ctr.name],
+        encryptionServerToClient: [SSHCipherType.aes128ctr.name],
+        macClientToServer: [SSHMacType.hmacSha256.name],
+        macServerToClient: [SSHMacType.hmacSha256.name],
+        compressionClientToServer: const ['none'],
+        compressionServerToClient: const ['none'],
+        firstKexPacketFollows: false,
+      ).encode();
+
+      await transport.handleMessageKexInit(serverKexInit);
+      final clientInit = SSH_Message_KexInit.decode(transport.localKexInit!);
+      expect(
+        clientInit.serverHostKeyAlgorithms,
+        containsAll(['ssh-mldsa87-p384-cert', 'ssh-mldsa87-p384']),
+      );
+
+      final cInit = transport.kexPublicKey!;
+      final (ct, kPq) = backend.mlKem1024Encapsulate(cInit.sublist(0, 1568))!;
+      final srv = SSHKexNist.p384();
+      final kCl = await srv.computeRawSecretAsync(cInit.sublist(1568));
+      final sReply = Uint8List(1568 + 97)
+        ..setRange(0, 1568, ct)
+        ..setRange(1568, 1568 + 97, srv.publicKey);
+      final sharedSecret = SHA384Digest().process(
+        Uint8List(80)
+          ..setRange(0, 32, kPq)
+          ..setRange(32, 80, kCl),
+      );
+      final exchangeHash = SSHKexUtils.computeExchangeHash(
+        digest: SHA384Digest(),
+        clientVersion: transport.localVersion,
+        serverVersion: 'SSH-2.0-OpenSSH_10.7',
+        clientKexInit: transport.localKexInit!,
+        serverKexInit: serverKexInit,
+        hostKey: certBlob,
+        clientPublicKey: cInit,
+        serverPublicKey: sReply,
+        sharedSecretBytes: sharedSecret,
+      );
+      final reply = SSH_Message_KexECDH_Reply(
+        hostPublicKey: certBlob,
+        ecdhPublicKey: sReply,
+        signature: host.sign(exchangeHash).encode(),
+      ).encode();
+      await transport.handleMessageKexReply(reply);
+      await transport.handleMessageNewKeys();
+      expect(transport.encryptCipher, isNotNull);
+
+      // Capability gating: omit ssh-mldsa87-p384* when backend disables ML-DSA-87.
+      sshCryptoBackend =
+          _MockPqcBackend(enableMlDsa: true, enableMlDsa87: false);
+      final gated = SSHTransport(_NullSocket())
+        ..receivedVersion('SSH-2.0-OpenSSH_10.7');
+      await gated.handleMessageKexInit(SSH_Message_KexInit(
+        kexAlgorithms: [SSHKexType.nistp384.name],
+        serverHostKeyAlgorithms: [
+          SSHHostkeyType.mldsa87P384.name,
+          SSHHostkeyType.ecdsa384.name,
+        ],
+        encryptionClientToServer: [SSHCipherType.aes128ctr.name],
+        encryptionServerToClient: [SSHCipherType.aes128ctr.name],
+        macClientToServer: [SSHMacType.hmacSha256.name],
+        macServerToClient: [SSHMacType.hmacSha256.name],
+        compressionClientToServer: const ['none'],
+        compressionServerToClient: const ['none'],
+        firstKexPacketFollows: false,
+      ).encode());
+      final gatedInit = SSH_Message_KexInit.decode(gated.localKexInit!);
+      expect(
+        gatedInit.serverHostKeyAlgorithms,
+        isNot(contains('ssh-mldsa87-p384')),
+      );
+      expect(
+        gatedInit.serverHostKeyAlgorithms,
+        isNot(contains('ssh-mldsa87-p384-cert')),
+      );
+
+      // Reverse independent gating: ML-DSA-87 enabled, ML-DSA-44 disabled.
+      sshCryptoBackend =
+          _MockPqcBackend(enableMlDsa: false, enableMlDsa87: true);
+      final reverseGated = SSHTransport(_NullSocket())
+        ..receivedVersion('SSH-2.0-OpenSSH_10.7');
+      await reverseGated.handleMessageKexInit(SSH_Message_KexInit(
+        kexAlgorithms: [SSHKexType.nistp384.name],
+        serverHostKeyAlgorithms: [SSHHostkeyType.mldsa87P384.name],
+        encryptionClientToServer: [SSHCipherType.aes128ctr.name],
+        encryptionServerToClient: [SSHCipherType.aes128ctr.name],
+        macClientToServer: [SSHMacType.hmacSha256.name],
+        macServerToClient: [SSHMacType.hmacSha256.name],
+        compressionClientToServer: const ['none'],
+        compressionServerToClient: const ['none'],
+        firstKexPacketFollows: false,
+      ).encode());
+      final reverseInit =
+          SSH_Message_KexInit.decode(reverseGated.localKexInit!);
+      expect(
+        reverseInit.serverHostKeyAlgorithms,
+        containsAll(['ssh-mldsa87-p384-cert', 'ssh-mldsa87-p384']),
+      );
+      expect(
+        reverseInit.serverHostKeyAlgorithms,
+        isNot(contains('ssh-mldsa44-ed25519')),
+      );
+    });
+
+    test(
+        'pinned _kexBackend verifies plain hostkey and CA cert even after global backend cleared',
+        () async {
+      final backend = _MockPqcBackend();
+      sshCryptoBackend = backend;
+      final host = OpenSSHMldsa87P384KeyPair.generate();
+      final hostPub = host.toPublicKey().encode();
+
+      final transport = SSHTransport(
+        _NullSocket(),
+        onVerifyHostKey: (type, fp) => type == 'ssh-mldsa87-p384',
+      )..receivedVersion('SSH-2.0-OpenSSH_10.7');
+      final serverKexInit = SSH_Message_KexInit(
+        kexAlgorithms: [SSHKexType.mlkem1024nistp384.name],
+        serverHostKeyAlgorithms: [SSHHostkeyType.mldsa87P384.name],
+        encryptionClientToServer: [SSHCipherType.aes128ctr.name],
+        encryptionServerToClient: [SSHCipherType.aes128ctr.name],
+        macClientToServer: [SSHMacType.hmacSha256.name],
+        macServerToClient: [SSHMacType.hmacSha256.name],
+        compressionClientToServer: const ['none'],
+        compressionServerToClient: const ['none'],
+        firstKexPacketFollows: false,
+      ).encode();
+      await transport.handleMessageKexInit(serverKexInit);
+
+      final cInit = transport.kexPublicKey!;
+      final (ct, kPq) = backend.mlKem1024Encapsulate(cInit.sublist(0, 1568))!;
+      final srv = SSHKexNist.p384();
+      final kCl = await srv.computeRawSecretAsync(cInit.sublist(1568));
+      final sReply = Uint8List(1568 + 97)
+        ..setRange(0, 1568, ct)
+        ..setRange(1568, 1568 + 97, srv.publicKey);
+      final sharedSecret = SHA384Digest().process(
+        Uint8List(80)
+          ..setRange(0, 32, kPq)
+          ..setRange(32, 80, kCl),
+      );
+      final exchangeHash = SSHKexUtils.computeExchangeHash(
+        digest: SHA384Digest(),
+        clientVersion: transport.localVersion,
+        serverVersion: 'SSH-2.0-OpenSSH_10.7',
+        clientKexInit: transport.localKexInit!,
+        serverKexInit: serverKexInit,
+        hostKey: hostPub,
+        clientPublicKey: cInit,
+        serverPublicKey: sReply,
+        sharedSecretBytes: sharedSecret,
+      );
+      final sigBytes = host.sign(exchangeHash).encode();
+      final reply = SSH_Message_KexECDH_Reply(
+        hostPublicKey: hostPub,
+        ecdhPublicKey: sReply,
+        signature: sigBytes,
+      ).encode();
+
+      // Clear global backend AFTER transport captured `_kexBackend`.
+      sshCryptoBackend = null;
+      await transport.handleMessageKexReply(reply);
+      await transport.handleMessageNewKeys();
+      expect(transport.encryptCipher, isNotNull);
+    });
+
+    test(
+        'rejects non-canonical mpints, out-of-range r/s, invalid scalars, compressed points, and truncated blobs',
+        () {
+      final backend = _MockPqcBackend();
+      sshCryptoBackend = backend;
+      final kp = OpenSSHMldsa87P384KeyPair.generate();
+      final pub = kp.toPublicKey() as SSHMldsa87P384PublicKey;
+      final data = Uint8List.fromList(utf8.encode('strict validation'));
+      final sig = kp.sign(data);
+
+      // r >= n and s >= n must fail closed BEFORE touching ML-DSA verify.
+      backend.lastVerifyContext = null;
+      expect(
+        pub.verify(
+          data,
+          SSHMldsa87P384Signature(
+            mldsa87Signature: sig.mldsa87Signature,
+            r: p384DomainParameters.n,
+            s: sig.s,
+          ),
+        ),
+        isFalse,
+      );
+      expect(backend.lastVerifyContext, isNull);
+      expect(
+        pub.verify(
+          data,
+          SSHMldsa87P384Signature(
+            mldsa87Signature: sig.mldsa87Signature,
+            r: sig.r,
+            s: p384DomainParameters.n,
+          ),
+        ),
+        isFalse,
+      );
+
+      // Non-canonical mpints (negative sign bit, redundant leading 0x00,
+      // empty, oversized) and trailing bytes in composite signature.
+      Uint8List wrapSig(List<int> rBytes, List<int> sBytes,
+          [List<int> extra = const []]) {
+        final csig = SSHMessageWriter()
+          ..writeBytes(sig.mldsa87Signature)
+          ..writeString(Uint8List.fromList(rBytes))
+          ..writeString(Uint8List.fromList(sBytes))
+          ..writeBytes(Uint8List.fromList(extra));
+        final out = SSHMessageWriter()
+          ..writeUtf8(SSHMldsa87P384Signature.type)
+          ..writeString(csig.takeBytes());
+        return out.takeBytes();
+      }
+
+      for (final malformed in [
+        wrapSig([0x80, 0x01], [0x01]), // negative mpint
+        wrapSig([0x00, 0x01], [0x01]), // redundant leading zero
+        wrapSig([], [0x01]), // zero/empty mpint
+        wrapSig(List.filled(50, 0x01), [0x01]), // oversized mpint
+        wrapSig([0x01], [0x01], [0x00]), // trailing byte in csig
+        Uint8List(10), // truncated outer signature
+      ]) {
+        expect(
+          () => SSHMldsa87P384Signature.decode(malformed),
+          throwsFormatException,
+        );
+      }
+
+      // Compressed P-384 point, out-of-field x >= p, and truncated composite blob.
+      final compressed = Uint8List.fromList(kp.p384PublicKey)..[0] = 0x02;
+      expect(() => validateP384PublicPoint(compressed), throwsFormatException);
+      final outOfField = Uint8List(p384UncompressedPointLength)
+        ..[0] = 0x04
+        ..fillRange(1, 1 + p384ScalarLength, 0xff);
+      expect(() => validateP384PublicPoint(outOfField), throwsFormatException);
+      expect(
+        () => decodeMldsa87P384CompositePublicKey(Uint8List(2692)),
+        throwsFormatException,
+      );
+      expect(
+        () => SSHMldsa87P384PublicKey.decode(Uint8List(12)),
+        throwsFormatException,
+      );
+
+      // Invalid private scalars (0, >= n, mismatched Q) and malformed readFrom.
+      expect(
+        () => OpenSSHMldsa87P384KeyPair(
+          mldsa87PublicKey: kp.mldsa87PublicKey,
+          p384PublicKey: kp.p384PublicKey,
+          mldsa87Seed: kp.mldsa87Seed,
+          p384D: BigInt.zero,
+        ),
+        throwsArgumentError,
+      );
+      expect(
+        () => OpenSSHMldsa87P384KeyPair(
+          mldsa87PublicKey: kp.mldsa87PublicKey,
+          p384PublicKey: kp.p384PublicKey,
+          mldsa87Seed: kp.mldsa87Seed,
+          p384D: p384DomainParameters.n,
+        ),
+        throwsArgumentError,
+      );
+      expect(
+        () => OpenSSHMldsa87P384KeyPair(
+          mldsa87PublicKey: kp.mldsa87PublicKey,
+          p384PublicKey: kp.p384PublicKey,
+          mldsa87Seed: kp.mldsa87Seed,
+          p384D: kp.p384D == BigInt.one ? BigInt.two : BigInt.one,
+        ),
+        throwsArgumentError,
+      );
+
+      // Trailing byte in skbuf must throw FormatException.
+      final badSk = (SSHMessageWriter()
+            ..writeBytes(kp.mldsa87Seed)
+            ..writeMpint(kp.p384D)
+            ..writeUint8(0x99))
+          .takeBytes();
+      final badEntry = (SSHMessageWriter()
+            ..writeString(pub.compositePublicKey)
+            ..writeString(badSk)
+            ..writeUtf8('c'))
+          .takeBytes();
+      expect(
+        () => OpenSSHMldsa87P384KeyPair.readFrom(SSHMessageReader(badEntry)),
+        throwsFormatException,
+      );
+    });
+
+    test(
+        'defensively copies buffers and validates native ecdhKeyPair(nistp384)',
+        () {
+      sshCryptoBackend = _MockPqcBackend();
+      final kp = OpenSSHMldsa87P384KeyPair.generate();
+      final pubCopy = Uint8List.fromList(kp.mldsa87PublicKey);
+      final qCopy = Uint8List.fromList(kp.p384PublicKey);
+      final seedCopy = Uint8List.fromList(kp.mldsa87Seed);
+      final constructed = OpenSSHMldsa87P384KeyPair(
+        mldsa87PublicKey: pubCopy,
+        p384PublicKey: qCopy,
+        mldsa87Seed: seedCopy,
+        p384D: kp.p384D,
+      );
+      pubCopy.fillRange(0, pubCopy.length, 0);
+      qCopy.fillRange(0, qCopy.length, 0);
+      seedCopy.fillRange(0, seedCopy.length, 0);
+      expect(constructed.mldsa87PublicKey, equals(kp.mldsa87PublicKey));
+      expect(constructed.p384PublicKey, equals(kp.p384PublicKey));
+      expect(constructed.mldsa87Seed, equals(kp.mldsa87Seed));
+
+      // Native ecdhKeyPair('nistp384') valid & malformed length rejection.
+      sshCryptoBackend = _MockNativeP384Backend(valid: true);
+      final nativeKp = OpenSSHMldsa87P384KeyPair.generate();
+      expect(nativeKp.p384PublicKey.length, p384UncompressedPointLength);
+
+      sshCryptoBackend = _MockNativeP384Backend(valid: false);
+      expect(() => OpenSSHMldsa87P384KeyPair.generate(), throwsStateError);
+    });
+
+    test(
+        'hostkeys-00@openssh.com parses ssh-mldsa87-p384 and local signer gating works',
+        () {
+      sshCryptoBackend = _MockPqcBackend();
+      final kp = OpenSSHMldsa87P384KeyPair.generate();
+      final validBlob = kp.toPublicKey().encode();
+      final badBlob = (SSHMessageWriter()
+            ..writeUtf8('ssh-mldsa87-p384')
+            ..writeString(Uint8List(10)))
+          .takeBytes();
+      final msgBytes = (SSHMessageWriter()
+            ..writeUint8(SSH_Message_Global_Request.messageId)
+            ..writeUtf8('hostkeys-00@openssh.com')
+            ..writeBool(false)
+            ..writeString(badBlob)
+            ..writeString(validBlob))
+          .takeBytes();
+      final req = SSH_Message_Global_Request.decode(msgBytes);
+      expect(req.hostKeys, hasLength(1));
+      expect(req.hostKeys!.single, isA<SSHMldsa87P384PublicKey>());
+
+      // Local keypair & signer gating.
+      final disabled = _MockPqcBackend(enableMlDsa: true, enableMlDsa87: false);
+      expect(isLocalKeyPairSupported(kp, sshCryptoBackend), isTrue);
+      expect(isLocalKeyPairSupported(kp, disabled), isFalse);
+      expect(isLocalSignerSupported(kp.signer, sshCryptoBackend), isTrue);
+      expect(isLocalSignerSupported(kp.signer, disabled), isFalse);
+      expect(
+        isLocalSignerSupported(_ExternalDummySigner(validBlob), disabled),
+        isTrue,
+      );
+    });
+  });
+}
+
+final class _MockNativeP384Backend extends _MockPqcBackend {
+  _MockNativeP384Backend({required this.valid});
+
+  final bool valid;
+
+  @override
+  (Uint8List, Uint8List)? ecdhKeyPair(String curveId) {
+    if (curveId != 'nistp384') return null;
+    if (!valid) {
+      return (Uint8List(32)..[31] = 7, Uint8List(97)..[0] = 0x04);
+    }
+    final priv = Uint8List(p384ScalarLength)..[p384ScalarLength - 1] = 9;
+    final pub = (p384DomainParameters.G * BigInt.from(9))!.getEncoded(false);
+    return (priv, pub);
+  }
+}
+
+class _ExternalDummySigner implements SSHSigner {
+  _ExternalDummySigner(this.publicKey);
+
+  @override
+  final Uint8List publicKey;
+
+  @override
+  String get type => SSHMldsa87P384PublicKey.type;
+
+  @override
+  Future<Uint8List> sign(Uint8List data) async => Uint8List(0);
 }

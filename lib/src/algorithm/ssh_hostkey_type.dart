@@ -9,6 +9,7 @@ class SSHHostkeyType extends SSHAlgorithm {
   static const ecdsa521 = SSHHostkeyType._('ecdsa-sha2-nistp521');
   static const ed25519 = SSHHostkeyType._('ssh-ed25519');
   static const mldsa44Ed25519 = SSHHostkeyType._('ssh-mldsa44-ed25519');
+  static const mldsa87P384 = SSHHostkeyType._('ssh-mldsa87-p384');
 
   /// OpenSSH host certificates (PROTOCOL.certkeys): the host key, signed by a
   /// certificate authority. The key inside is what signs the exchange.
@@ -28,6 +29,8 @@ class SSHHostkeyType extends SSHAlgorithm {
       SSHHostkeyType._('ssh-ed25519-cert-v01@openssh.com', ed25519);
   static const mldsa44Ed25519Cert =
       SSHHostkeyType._('ssh-mldsa44-ed25519-cert', mldsa44Ed25519);
+  static const mldsa87P384Cert =
+      SSHHostkeyType._('ssh-mldsa87-p384-cert', mldsa87P384);
 
   const SSHHostkeyType._(this.name, [this.certified]);
 
@@ -45,4 +48,6 @@ class SSHHostkeyType extends SSHAlgorithm {
   SSHHostkeyType get keyType => certified ?? this;
 
   bool get requiresMlDsa44 => keyType == mldsa44Ed25519;
+
+  bool get requiresMlDsa87 => keyType == mldsa87P384;
 }

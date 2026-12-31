@@ -8,6 +8,7 @@ import 'package:dartssh2/dartssh2.dart';
 import 'package:dartssh2/src/hostkey/hostkey_ecdsa.dart';
 import 'package:dartssh2/src/hostkey/hostkey_ed25519.dart';
 import 'package:dartssh2/src/hostkey/hostkey_mldsa44_ed25519.dart';
+import 'package:dartssh2/src/hostkey/hostkey_mldsa87_p384.dart';
 import 'package:dartssh2/src/hostkey/hostkey_rsa.dart';
 import 'package:dartssh2/src/message/base.dart';
 import 'package:dartssh2/src/utils/bigint.dart';
@@ -313,6 +314,9 @@ class OpenSSHKeyPairs {
           break;
         case 'ssh-mldsa44-ed25519':
           keypairs.add(OpenSSHMldsa44Ed25519KeyPair.readFrom(reader));
+          break;
+        case 'ssh-mldsa87-p384':
+          keypairs.add(OpenSSHMldsa87P384KeyPair.readFrom(reader));
           break;
         case 'ecdsa-sha2-nistp256':
         case 'ecdsa-sha2-nistp384':
@@ -788,6 +792,328 @@ class OpenSSHMldsa44Ed25519KeyPair with OpenSSHKeyPair {
     writer.writeString(publicKey);
     writer.writeString(privateKey);
     writer.writeUtf8(comment);
+  }
+
+  @override
+  String toString() {
+    return '$runtimeType(comment: "$comment")';
+  }
+}
+
+/// Composite ML-DSA-87 + ECDSA NIST P-384 OpenSSH key pair (`ssh-mldsa87-p384`).
+///
+/// Matches OpenSSH 10.7 `ssh-mldsa-ecdsa.c`:
+/// - Wire public blob: `mldsa87_pk[2592] || string(Q[97])` (2693 bytes).
+/// - Wire private blob: `mldsa87_seed[32] || mpint(d)`.
+class OpenSSHMldsa87P384KeyPair with OpenSSHKeyPair {
+  @override
+  final name = SSHMldsa87P384PublicKey.type;
+
+  @override
+  final type = SSHMldsa87P384PublicKey.type;
+
+  final Uint8List mldsa87PublicKey;
+
+  final Uint8List p384PublicKey;
+
+  final Uint8List mldsa87Seed;
+
+  final BigInt p384D;
+
+  final String comment;
+
+  factory OpenSSHMldsa87P384KeyPair({
+    required Uint8List mldsa87PublicKey,
+    required Uint8List p384PublicKey,
+    required Uint8List mldsa87Seed,
+    required BigInt p384D,
+    String comment = '',
+  }) {
+    if (mldsa87PublicKey.length != mldsa87PublicKeyLength) {
+      throw ArgumentError.value(
+        mldsa87PublicKey.length,
+        'mldsa87PublicKey.length',
+        'must be $mldsa87PublicKeyLength bytes',
+      );
+    }
+    if (mldsa87Seed.length != mldsa87SeedLength) {
+      throw ArgumentError.value(
+        mldsa87Seed.length,
+        'mldsa87Seed.length',
+        'must be $mldsa87SeedLength bytes',
+      );
+    }
+    validateP384PublicPoint(p384PublicKey);
+    final curve = p384DomainParameters;
+    if (p384D <= BigInt.zero || p384D >= curve.n) {
+      throw ArgumentError(
+        'p384D must be strictly within (0, secp384r1.n)',
+      );
+    }
+    final derivedQ = (curve.G * p384D)?.getEncoded(false);
+    if (derivedQ == null || !derivedQ.equals(p384PublicKey)) {
+      throw ArgumentError(
+        'NIST P-384 private scalar does not match public point',
+      );
+    }
+    return OpenSSHMldsa87P384KeyPair._validated(
+      mldsa87PublicKey: Uint8List.fromList(mldsa87PublicKey),
+      p384PublicKey: Uint8List.fromList(p384PublicKey),
+      mldsa87Seed: Uint8List.fromList(mldsa87Seed),
+      p384D: p384D,
+      comment: comment,
+    );
+  }
+
+  OpenSSHMldsa87P384KeyPair._validated({
+    required this.mldsa87PublicKey,
+    required this.p384PublicKey,
+    required this.mldsa87Seed,
+    required this.p384D,
+    required this.comment,
+  });
+
+  /// Generates a fresh composite key pair using [sshCryptoBackend] for the
+  /// ML-DSA-87 component (and native P-384 generation when available).
+  static OpenSSHMldsa87P384KeyPair generate({
+    String comment = '',
+    Random? random,
+  }) {
+    final rng = random ?? Random.secure();
+    final mldsaSeed = Uint8List(mldsa87SeedLength);
+    try {
+      for (var i = 0; i < mldsaSeed.length; i++) {
+        mldsaSeed[i] = rng.nextInt(256);
+      }
+      final BigInt d;
+      final Uint8List q;
+      final bool derivedDirectly;
+      if (random == null) {
+        final nativeEc = sshCryptoBackend?.ecdhKeyPair('nistp384');
+        if (nativeEc != null) {
+          final (privBytes, pubBytes) = nativeEc;
+          try {
+            if (privBytes.length != p384ScalarLength ||
+                pubBytes.length != p384UncompressedPointLength ||
+                pubBytes[0] != 0x04) {
+              throw StateError(
+                'SSHCryptoBackend.ecdhKeyPair(nistp384) returned invalid key '
+                'sizes (priv=${privBytes.length}, pub=${pubBytes.length})',
+              );
+            }
+            d = _bytesToUnsignedBigInt(privBytes);
+            q = pubBytes;
+            derivedDirectly = false;
+          } finally {
+            privBytes.fillRange(0, privBytes.length, 0);
+          }
+        } else {
+          (d, q) = _generateP384Dart(rng);
+          derivedDirectly = true;
+        }
+      } else {
+        (d, q) = _generateP384Dart(rng);
+        derivedDirectly = true;
+      }
+      if (derivedDirectly) {
+        final mldsaPk = _deriveMlDsa87PublicKey(mldsaSeed);
+        return OpenSSHMldsa87P384KeyPair._validated(
+          mldsa87PublicKey: Uint8List.fromList(mldsaPk),
+          p384PublicKey: q,
+          mldsa87Seed: Uint8List.fromList(mldsaSeed),
+          p384D: d,
+          comment: comment,
+        );
+      }
+      return fromComponents(
+        mldsa87Seed: mldsaSeed,
+        p384D: d,
+        p384PublicKey: q,
+        comment: comment,
+      );
+    } finally {
+      mldsaSeed.fillRange(0, mldsaSeed.length, 0);
+    }
+  }
+
+  /// Derives a composite key pair deterministically from a 32-byte ML-DSA-87
+  /// seed and a NIST P-384 private scalar [p384D].
+  static OpenSSHMldsa87P384KeyPair fromComponents({
+    required Uint8List mldsa87Seed,
+    required BigInt p384D,
+    Uint8List? p384PublicKey,
+    String comment = '',
+  }) {
+    if (mldsa87Seed.length != mldsa87SeedLength) {
+      throw ArgumentError.value(
+        mldsa87Seed.length,
+        'mldsa87Seed.length',
+        'must be $mldsa87SeedLength bytes',
+      );
+    }
+    final mldsaPk = _deriveMlDsa87PublicKey(mldsa87Seed);
+    final curve = p384DomainParameters;
+    if (p384D <= BigInt.zero || p384D >= curve.n) {
+      throw ArgumentError(
+        'p384D must be strictly within (0, secp384r1.n)',
+      );
+    }
+    if (p384PublicKey == null) {
+      final q = (curve.G * p384D)!.getEncoded(false);
+      return OpenSSHMldsa87P384KeyPair._validated(
+        mldsa87PublicKey: Uint8List.fromList(mldsaPk),
+        p384PublicKey: Uint8List.fromList(q),
+        mldsa87Seed: Uint8List.fromList(mldsa87Seed),
+        p384D: p384D,
+        comment: comment,
+      );
+    }
+    return OpenSSHMldsa87P384KeyPair(
+      mldsa87PublicKey: mldsaPk,
+      p384PublicKey: p384PublicKey,
+      mldsa87Seed: mldsa87Seed,
+      p384D: p384D,
+      comment: comment,
+    );
+  }
+
+  static Uint8List _deriveMlDsa87PublicKey(Uint8List mldsa87Seed) {
+    final mldsaPk = sshCryptoBackend?.mlDsa87PublicKeyFromSeed(mldsa87Seed);
+    if (mldsaPk == null) {
+      throw UnsupportedError(
+        'ssh-mldsa87-p384 key generation requires an SSHCryptoBackend with '
+        'ML-DSA-87 support',
+      );
+    }
+    if (mldsaPk.length != mldsa87PublicKeyLength) {
+      throw StateError(
+        'SSHCryptoBackend.mlDsa87PublicKeyFromSeed returned '
+        '${mldsaPk.length} bytes, expected $mldsa87PublicKeyLength',
+      );
+    }
+    return mldsaPk;
+  }
+
+  static (BigInt, Uint8List) _generateP384Dart(Random rng) {
+    final curve = p384DomainParameters;
+    final bytes = Uint8List(p384ScalarLength);
+    try {
+      while (true) {
+        for (var i = 0; i < bytes.length; i++) {
+          bytes[i] = rng.nextInt(256);
+        }
+        final d = _bytesToUnsignedBigInt(bytes);
+        if (d > BigInt.zero && d < curve.n) {
+          final q = (curve.G * d)!.getEncoded(false);
+          return (d, q);
+        }
+      }
+    } finally {
+      bytes.fillRange(0, bytes.length, 0);
+    }
+  }
+
+  static BigInt _bytesToUnsignedBigInt(Uint8List bytes) {
+    var result = BigInt.zero;
+    for (final b in bytes) {
+      result = (result << 8) | BigInt.from(b);
+    }
+    return result;
+  }
+
+  factory OpenSSHMldsa87P384KeyPair.readFrom(SSHMessageReader reader) {
+    final Uint8List pkBytes;
+    final Uint8List skBytes;
+    final String comment;
+    try {
+      pkBytes = reader.readString();
+      skBytes = reader.readString();
+      comment = reader.readUtf8(allowMalformed: true);
+    } on RangeError catch (e) {
+      throw FormatException('Truncated ssh-mldsa87-p384 private key: $e');
+    }
+    final (mldsaPk, q) = decodeMldsa87P384CompositePublicKey(pkBytes);
+    if (skBytes.length < mldsa87SeedLength) {
+      throw FormatException(
+        'Invalid ssh-mldsa87-p384 private key length: ${skBytes.length}',
+      );
+    }
+    final skReader = SSHMessageReader(skBytes);
+    final mldsaSeed = skReader.readBytes(mldsa87SeedLength);
+    final d = readCanonicalPositiveP384Mpint(skReader);
+    if (!skReader.isDone) {
+      throw const FormatException(
+        'Unexpected trailing data in ssh-mldsa87-p384 private key',
+      );
+    }
+    try {
+      return OpenSSHMldsa87P384KeyPair(
+        mldsa87PublicKey: mldsaPk,
+        p384PublicKey: q,
+        mldsa87Seed: mldsaSeed,
+        p384D: d,
+        comment: comment,
+      );
+    } on ArgumentError catch (e) {
+      throw FormatException('Invalid ssh-mldsa87-p384 key pair: $e');
+    }
+  }
+
+  @override
+  SSHHostKey toPublicKey() {
+    return SSHMldsa87P384PublicKey.validated(
+      Uint8List.fromList(mldsa87PublicKey),
+      Uint8List.fromList(p384PublicKey),
+    );
+  }
+
+  @override
+  SSHMldsa87P384Signature sign(Uint8List data) {
+    final mPrime = buildMldsa87P384MessageRepresentative(data);
+    final mldsaSig = sshCryptoBackend?.mlDsa87Sign(
+      mldsa87Seed,
+      mPrime,
+      mldsa87P384CompositeLabel,
+    );
+    if (mldsaSig == null) {
+      throw UnsupportedError(
+        'ssh-mldsa87-p384 signing requires an SSHCryptoBackend with '
+        'ML-DSA-87 support',
+      );
+    }
+    if (mldsaSig.length != mldsa87SignatureLength) {
+      throw StateError(
+        'SSHCryptoBackend.mlDsa87Sign returned ${mldsaSig.length} bytes, '
+        'expected $mldsa87SignatureLength',
+      );
+    }
+    final ecdsaSig =
+        OpenSSHEcdsaKeyPair('nistp384', p384PublicKey, p384D, comment)
+            .sign(mPrime);
+    return SSHMldsa87P384Signature(
+      mldsa87Signature: mldsaSig,
+      r: ecdsaSig.r,
+      s: ecdsaSig.s,
+    );
+  }
+
+  @override
+  void writeTo(SSHMessageWriter writer) {
+    final pkbuf =
+        encodeMldsa87P384CompositePublicKey(mldsa87PublicKey, p384PublicKey);
+    final dBytes = encodeCanonicalPositiveMpintBytes(p384D);
+    final skbuf = SSHMessageWriter(copy: true);
+    try {
+      skbuf
+        ..writeBytes(mldsa87Seed)
+        ..writeString(dBytes);
+    } finally {
+      dBytes.fillRange(0, dBytes.length, 0);
+    }
+    writer
+      ..writeString(pkbuf)
+      ..writeString(skbuf.takeBytes())
+      ..writeUtf8(comment);
   }
 
   @override

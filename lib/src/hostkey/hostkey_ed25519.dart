@@ -30,11 +30,20 @@ class SSHEd25519PublicKey implements SSHHostKey {
   }
 
   /// Verifies Ed25519 [signature] on [message] with private key matching [publicKey].
-  bool verify(Uint8List message, SSHEd25519Signature signature) {
+  bool verify(Uint8List message, SSHEd25519Signature signature) =>
+      verifyWithBackend(message, signature, sshCryptoBackend);
+
+  /// Verifies [signature] over [message] using [backend] (pinned per
+  /// transport) rather than the global [sshCryptoBackend].
+  bool verifyWithBackend(
+    Uint8List message,
+    SSHEd25519Signature signature,
+    SSHCryptoBackend? backend,
+  ) {
     // `null` is "this backend does not do Ed25519"; `false` is "not a
     // valid signature". Reading one as the other decides whether to trust
     // a host, so they are kept apart here rather than at the far end.
-    final native = sshCryptoBackend?.ed25519Verify(
+    final native = backend?.ed25519Verify(
       key,
       message,
       signature.signature,

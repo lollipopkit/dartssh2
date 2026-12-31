@@ -46,10 +46,17 @@ class SSHEcdsaPublicKey implements SSHHostKey {
   bool verify(
     Uint8List message,
     SSHEcdsaSignature signature,
+  ) =>
+      verifyWithBackend(message, signature, sshCryptoBackend);
+
+  bool verifyWithBackend(
+    Uint8List message,
+    SSHEcdsaSignature signature,
+    SSHCryptoBackend? backend,
   ) {
     // Three-valued on purpose — see the Ed25519 host key for why `null` and
     // `false` must not collapse into each other here.
-    final native = sshCryptoBackend?.ecdsaVerify(
+    final native = backend?.ecdsaVerify(
       curveId,
       q,
       message,

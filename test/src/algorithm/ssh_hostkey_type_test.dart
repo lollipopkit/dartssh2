@@ -16,6 +16,11 @@ void main() {
         SSHHostkeyType.mldsa44Ed25519Cert.name,
         equals('ssh-mldsa44-ed25519-cert'),
       );
+      expect(SSHHostkeyType.mldsa87P384.name, equals('ssh-mldsa87-p384'));
+      expect(
+        SSHHostkeyType.mldsa87P384Cert.name,
+        equals('ssh-mldsa87-p384-cert'),
+      );
     });
 
     test('a certificate signs with the key it certifies', () {
@@ -28,15 +33,19 @@ void main() {
         SSHHostkeyType.ecdsa521Cert: SSHHostkeyType.ecdsa521,
         SSHHostkeyType.ed25519Cert: SSHHostkeyType.ed25519,
         SSHHostkeyType.mldsa44Ed25519Cert: SSHHostkeyType.mldsa44Ed25519,
+        SSHHostkeyType.mldsa87P384Cert: SSHHostkeyType.mldsa87P384,
       };
       for (final MapEntry(key: cert, value: key) in certs.entries) {
         expect(cert.isCertificate, isTrue);
         expect(cert.keyType, same(key));
         expect(
           cert.name,
-          cert == SSHHostkeyType.mldsa44Ed25519Cert
-              ? equals('ssh-mldsa44-ed25519-cert')
-              : endsWith('-cert-v01@openssh.com'),
+          switch (cert) {
+            SSHHostkeyType.mldsa44Ed25519Cert =>
+              equals('ssh-mldsa44-ed25519-cert'),
+            SSHHostkeyType.mldsa87P384Cert => equals('ssh-mldsa87-p384-cert'),
+            _ => endsWith('-cert-v01@openssh.com'),
+          },
         );
         expect(key.isCertificate, isFalse);
         expect(key.keyType, same(key));
@@ -49,13 +58,14 @@ void main() {
     test('by default, each certificate is just before the key it certifies',
         () {
       final offered = const SSHAlgorithms().hostkey;
-      // Without the certificates, the keys and their order are as before, so
-      // a server with no certificate negotiates the key it always did.
+      // Follows OpenSSH 10.7 preference order (PQ hybrids first, then P-384 /
+      // P-521 ahead of 256-bit curves) with each certificate before its key.
       expect(offered.where((t) => !t.isCertificate), [
         SSHHostkeyType.mldsa44Ed25519,
-        SSHHostkeyType.ed25519,
-        SSHHostkeyType.ecdsa521,
+        SSHHostkeyType.mldsa87P384,
         SSHHostkeyType.ecdsa384,
+        SSHHostkeyType.ecdsa521,
+        SSHHostkeyType.ed25519,
         SSHHostkeyType.ecdsa256,
         SSHHostkeyType.rsaSha512,
         SSHHostkeyType.rsaSha256,

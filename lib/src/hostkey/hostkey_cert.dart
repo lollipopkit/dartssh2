@@ -1,8 +1,10 @@
 import 'dart:typed_data';
 
+import 'package:dartssh2/src/algorithm/ssh_crypto_backend.dart';
 import 'package:dartssh2/src/hostkey/hostkey_ecdsa.dart';
 import 'package:dartssh2/src/hostkey/hostkey_ed25519.dart';
 import 'package:dartssh2/src/hostkey/hostkey_mldsa44_ed25519.dart';
+import 'package:dartssh2/src/hostkey/hostkey_mldsa87_p384.dart';
 import 'package:dartssh2/src/hostkey/hostkey_rsa.dart';
 import 'package:dartssh2/src/message/base.dart';
 import 'package:dartssh2/src/ssh_errors.dart';
@@ -45,6 +47,7 @@ class SSHHostCertificateTrust {
 class SSHHostCertificate {
   static const _suffix = '-cert-v01@openssh.com';
   static const _mldsa44Ed25519CertType = 'ssh-mldsa44-ed25519-cert';
+  static const _mldsa87P384CertType = 'ssh-mldsa87-p384-cert';
 
   /// `SSH_CERT_TYPE_HOST`.
   static const hostType = 2;
@@ -79,6 +82,19 @@ class SSHHostCertificate {
       }
       key
         ..writeUtf8(SSHMldsa44Ed25519PublicKey.type)
+        ..writeString(pk);
+      return SSHHostCertificate._(type, key.takeBytes(), data, reader.offset);
+    }
+    if (type == _mldsa87P384CertType) {
+      reader.readString(); // nonce
+      final pk = reader.readString();
+      try {
+        decodeMldsa87P384CompositePublicKey(pk);
+      } catch (e) {
+        throw SSHHostkeyError('Malformed $type public key: $e');
+      }
+      key
+        ..writeUtf8(SSHMldsa87P384PublicKey.type)
         ..writeString(pk);
       return SSHHostCertificate._(type, key.takeBytes(), data, reader.offset);
     }
@@ -147,7 +163,20 @@ class SSHHostCertificate {
   /// Throws [SSHHostkeyError] saying why a host reached as one of
   /// [principals] may not present this certificate at [now], for a caller
   /// that trusts its [signatureKey].
-  void verify({required List<String> principals, DateTime? now}) {
+  void verify({required List<String> principals, DateTime? now}) =>
+      verifyWithBackend(
+        principals: principals,
+        now: now,
+        backend: sshCryptoBackend,
+      );
+
+  /// Same as [verify], pinning cryptographic verification to [backend] rather
+  /// than reading the global [sshCryptoBackend].
+  void verifyWithBackend({
+    required List<String> principals,
+    DateTime? now,
+    required SSHCryptoBackend? backend,
+  }) {
     if (certType != hostType) {
       throw SSHHostkeyError(
           'Host presented a non-host certificate ($certType)');
@@ -175,12 +204,12 @@ class SSHHostCertificate {
         'it names ${this.principals.join(', ')}',
       );
     }
-    if (!_signedByAuthority()) {
+    if (!_signedByAuthority(backend)) {
       throw SSHHostkeyError('Host certificate signature is invalid');
     }
   }
 
-  bool _signedByAuthority() {
+  bool _signedByAuthority(SSHCryptoBackend? backend) {
     final keyType = SSHHostKey.getType(signatureKey);
     final signatureType = SSHSignature.getType(signature);
     // Decoded here, outside [_checks]: a malformed authority key or signature
@@ -189,7 +218,7 @@ class SSHHostCertificate {
       case SSHEd25519PublicKey.type:
         final key = SSHEd25519PublicKey.decode(signatureKey);
         final sig = SSHEd25519Signature.decode(signature);
-        return _checks(() => key.verify(signed, sig));
+        return _checks(() => key.verifyWithBackend(signed, sig, backend));
       case SSHMldsa44Ed25519PublicKey.type:
         if (signatureType != keyType) {
           throw SSHHostkeyError(
@@ -198,7 +227,16 @@ class SSHHostCertificate {
         }
         final key = SSHMldsa44Ed25519PublicKey.decode(signatureKey);
         final sig = SSHMldsa44Ed25519Signature.decode(signature);
-        return _checks(() => key.verify(signed, sig));
+        return _checks(() => key.verifyWithBackend(signed, sig, backend));
+      case SSHMldsa87P384PublicKey.type:
+        if (signatureType != keyType) {
+          throw SSHHostkeyError(
+            'Host certificate signature $signatureType does not match $keyType',
+          );
+        }
+        final key = SSHMldsa87P384PublicKey.decode(signatureKey);
+        final sig = SSHMldsa87P384Signature.decode(signature);
+        return _checks(() => key.verifyWithBackend(signed, sig, backend));
       case SSHRsaPublicKey.type:
         // SHA-1 is refused, as OpenSSH refuses it for authorities by default
         // (`CASignatureAlgorithms`).
@@ -221,7 +259,7 @@ class SSHHostCertificate {
         }
         final key = SSHEcdsaPublicKey.decode(signatureKey);
         final sig = SSHEcdsaSignature.decode(signature);
-        return _checks(() => key.verify(signed, sig));
+        return _checks(() => key.verifyWithBackend(signed, sig, backend));
       default:
         throw SSHHostkeyError('Unsupported certificate authority: $keyType');
     }
