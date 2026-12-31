@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:dartssh2/src/message/base.dart';
 import 'package:dartssh2/src/ssh_client.dart';
+import 'package:dartssh2/src/ssh_packet.dart';
 import 'package:dartssh2/src/ssh_transport.dart';
 import 'package:pinenacl/ed25519.dart' show SigningKey;
 import 'package:test/test.dart';
@@ -19,15 +20,21 @@ void main() {
     SSHUserInfoRequestHandler? onUserInfo,
     List<SSHSigner>? signers,
     Duration? authTimeout,
+    Duration? keepAliveInterval,
+    SSHAuthenticatedHandler? onAuthenticated,
+    SSHAlgorithms algorithms = const SSHAlgorithms(),
+    List<String> serverEncryptionAlgorithms = const ['aes128-ctr'],
   }) async {
     final socket = _RecordingSocket();
     final trace = <String>[];
     final client = SSHClient(
       socket,
       username: 'demo',
-      keepAliveInterval: null,
+      keepAliveInterval: keepAliveInterval,
       authTimeout: authTimeout,
+      algorithms: algorithms,
       onCheckHostKey: (_, __) => SSHHostkeyVerdict.accept,
+      onAuthenticated: onAuthenticated,
       onPasswordRequest: onPassword,
       onChangePasswordRequest: onChangePassword,
       onUserInfoRequest: onUserInfo,
@@ -38,7 +45,9 @@ void main() {
     )..transport.receivedVersion(TestKexServer.version);
     addTearDown(client.close);
 
-    await TestKexServer().exchange(
+    await TestKexServer(
+      encryptionAlgorithms: serverEncryptionAlgorithms,
+    ).exchange(
       client.transport,
       signer: SigningKey.generate(),
     );
@@ -310,6 +319,383 @@ void main() {
       // Calling disconnect() again on an already-closed client is a safe no-op.
       await expectLater(client.disconnect(), completes);
     });
+
+    test(
+        'emits no packets or socket writes after SSH_MSG_DISCONNECT even with active channels and pending operations',
+        () async {
+      final (client, trace, socket) = await connectToAuth();
+      client.handlePacket(SSH_Message_Userauth_Success().encode());
+      await client.authenticated;
+
+      final liveChannel = client.acceptChannelForTesting(
+        localChannelId: 0,
+        remoteChannelId: 7,
+        remoteInitialWindowSize: 65536,
+        remoteMaximumPacketSize: 32768,
+      );
+      final pausedChannel = client.acceptChannelForTesting(
+        localChannelId: 1,
+        remoteChannelId: 8,
+        remoteInitialWindowSize: 65536,
+        remoteMaximumPacketSize: 32768,
+      );
+      final pendingPing = client.ping();
+      final pendingExec = client.execute('echo hi');
+      final pendingPingError = expectLater(
+        pendingPing,
+        throwsA(isA<SSHStateError>()),
+      );
+      final pendingExecError = expectLater(
+        pendingExec,
+        throwsA(isA<SSHStateError>()),
+      );
+
+      final flushGate = Completer<void>();
+      socket.pendingFlush = flushGate.future;
+
+      final firstDisconnect = client.disconnect();
+      final secondDisconnect = client.disconnect();
+      await pumpEventQueue();
+
+      // Client-side operations fail synchronously during disconnect without
+      // waiting for the socket flush.
+      await pendingPingError;
+      await pendingExecError;
+      await expectLater(
+          liveChannel.channel.sent, throwsA(isA<SSHStateError>()));
+      await expectLater(client.forwardDynamic(), throwsA(isA<SSHStateError>()));
+
+      final writesAtFlush = socket.writeCount;
+      final disconnectIndex = trace.indexWhere(
+        (line) =>
+            line.startsWith('-> ') && line.contains('SSH_Message_Disconnect'),
+      );
+      expect(disconnectIndex, greaterThanOrEqualTo(0));
+
+      // Neither channel upload loops, window adjust on listen, destroy,
+      // inbound socket data, rekey, nor global requests may emit packets after
+      // DISCONNECT.
+      liveChannel.channel.addData(Uint8List.fromList([1, 2, 3]));
+      pausedChannel.channel.stream.listen((_) {});
+      pausedChannel.destroy();
+      socket.pushInbound(
+        SSHPacket.pack(
+          SSH_Message_KexInit(
+            kexAlgorithms: const ['curve25519-sha256'],
+            serverHostKeyAlgorithms: const ['ssh-ed25519'],
+            encryptionClientToServer: const ['aes128-ctr'],
+            encryptionServerToClient: const ['aes128-ctr'],
+            macClientToServer: const ['hmac-sha2-256'],
+            macServerToClient: const ['hmac-sha2-256'],
+            compressionClientToServer: const ['none'],
+            compressionServerToClient: const ['none'],
+            firstKexPacketFollows: false,
+          ).encode(),
+          align: SSHPacket.minAlign,
+        ),
+      );
+      client.handlePacket(SSH_Message_Global_Request.keepAlive().encode());
+      client.transport.rekey();
+      await expectLater(client.ping(), throwsA(isA<SSHStateError>()));
+      await pumpEventQueue();
+
+      flushGate.complete();
+      await Future.wait([firstDisconnect, secondDisconnect]);
+      await liveChannel.channel.done;
+      await pausedChannel.channel.done;
+      await expectLater(client.done, completes);
+
+      expect(client.isClosed, isTrue);
+      expect(socket.writeCount, writesAtFlush);
+      final outgoingAfterDisconnect = trace
+          .skip(disconnectIndex + 1)
+          .where((line) => line.startsWith('-> '))
+          .toList();
+      expect(outgoingAfterDisconnect, isEmpty);
+      expect(
+        trace.where(
+          (line) =>
+              line.startsWith('-> ') && line.contains('SSH_Message_Disconnect'),
+        ),
+        hasLength(1),
+      );
+    });
+
+    test('never injects CBC SSH_MSG_IGNORE after SSH_MSG_DISCONNECT', () async {
+      const cbcAlgorithms = SSHAlgorithms(
+        cipher: [SSHCipherType.aes128cbc],
+        mac: [SSHMacType.hmacSha256],
+      );
+      for (var i = 0; i < 30; i++) {
+        final (client, trace, _) = await connectToAuth(
+          algorithms: cbcAlgorithms,
+          serverEncryptionAlgorithms: const ['aes128-cbc'],
+        );
+        client.handlePacket(SSH_Message_Userauth_Success().encode());
+        await client.authenticated;
+
+        await client.disconnect();
+
+        final disconnectIndex = trace.indexWhere(
+          (line) =>
+              line.startsWith('-> ') && line.contains('SSH_Message_Disconnect'),
+        );
+        expect(disconnectIndex, greaterThanOrEqualTo(0));
+        final trailing = trace
+            .skip(disconnectIndex + 1)
+            .where((line) => line.startsWith('-> '))
+            .toList();
+        expect(trailing, isEmpty, reason: 'iteration $i emitted $trailing');
+      }
+    });
+
+    test('flushes SSH_MSG_DISCONNECT queued while another flush is in flight',
+        () async {
+      final (client, trace, socket) = await connectToAuth();
+      client.handlePacket(SSH_Message_Userauth_Success().encode());
+      await client.authenticated;
+
+      final firstFlush = Completer<void>();
+      socket.pendingFlush = firstFlush.future;
+      final inFlightFlush = client.flush();
+      await pumpEventQueue();
+
+      final writesBeforeDisconnect = socket.writeCount;
+      final disconnecting = client.disconnect();
+      await pumpEventQueue();
+      // Disconnect packet is held while firstFlush owns socket.sink.
+      expect(socket.writeCount, writesBeforeDisconnect);
+
+      socket.pendingFlush = null;
+      firstFlush.complete();
+      await Future.wait([inFlightFlush, disconnecting]);
+
+      // Exactly the held DISCONNECT frame was drained and flushed.
+      expect(socket.writeCount, writesBeforeDisconnect + 1);
+      expect(client.isClosed, isTrue);
+      final disconnectIndex = trace.indexWhere(
+        (line) =>
+            line.startsWith('-> ') && line.contains('SSH_Message_Disconnect'),
+      );
+      expect(
+        trace.skip(disconnectIndex + 1).where((line) => line.startsWith('-> ')),
+        isEmpty,
+      );
+    });
+
+    test(
+        'pending password callback completing during disconnect does not restart auth or fail client.done',
+        () async {
+      final passwordCompleter = Completer<String?>();
+      final (client, trace, socket) = await connectToAuth(
+        authTimeout: const Duration(milliseconds: 50),
+        onPassword: () => passwordCompleter.future,
+      );
+
+      client.handlePacket(SSH_Message_Userauth_Failure(
+        methodsLeft: const ['password'],
+        partialSuccess: false,
+      ).encode());
+      await settle();
+
+      final flushGate = Completer<void>();
+      socket.pendingFlush = flushGate.future;
+      final disconnecting = client.disconnect();
+      await pumpEventQueue();
+
+      final writesAtFlush = socket.writeCount;
+      passwordCompleter.complete('late-password');
+      await pumpEventQueue();
+
+      expect(client.isClosed, isFalse);
+      expect(socket.writeCount, writesAtFlush);
+
+      flushGate.complete();
+      await disconnecting;
+      await expectLater(client.done, completes);
+      final disconnectIndex = trace.indexWhere(
+        (line) =>
+            line.startsWith('-> ') && line.contains('SSH_Message_Disconnect'),
+      );
+      expect(
+        trace.skip(disconnectIndex + 1).where((line) => line.startsWith('-> ')),
+        isEmpty,
+      );
+    });
+
+    test(
+        'pending host key verification resolving during disconnect does not emit NEWKEYS or fail client.done',
+        () async {
+      final hostKeyCompleter = Completer<SSHHostkeyVerdict>();
+      final socket = _RecordingSocket();
+      final trace = <String>[];
+      final client = SSHClient(
+        socket,
+        username: 'demo',
+        keepAliveInterval: null,
+        handshakeTimeout: const Duration(milliseconds: 50),
+        onCheckHostKey: (_, __) => hostKeyCompleter.future,
+        printTrace: (line) {
+          if (line != null) trace.add(line);
+        },
+      )..transport.receivedVersion(TestKexServer.version);
+      addTearDown(client.close);
+
+      final exchange = TestKexServer().exchange(
+        client.transport,
+        signer: SigningKey.generate(),
+      );
+      await pumpEventQueue();
+
+      final flushGate = Completer<void>();
+      socket.pendingFlush = flushGate.future;
+      final disconnecting = client.disconnect();
+      await pumpEventQueue();
+
+      final writesAtFlush = socket.writeCount;
+      hostKeyCompleter.complete(SSHHostkeyVerdict.accept);
+      await pumpEventQueue();
+
+      expect(socket.writeCount, writesAtFlush);
+
+      flushGate.complete();
+      await disconnecting;
+      await exchange.catchError((_) {});
+      await expectLater(client.done, completes);
+      final disconnectIndex = trace.indexWhere(
+        (line) =>
+            line.startsWith('-> ') && line.contains('SSH_Message_Disconnect'),
+      );
+      expect(
+        trace.skip(disconnectIndex + 1).where((line) => line.startsWith('-> ')),
+        isEmpty,
+      );
+    });
+
+    test('disconnect inside onAuthenticated prevents keepalive from starting',
+        () async {
+      final flushGate = Completer<void>();
+      late SSHClient client;
+      Future<void>? disconnecting;
+      final (c, trace, socket) = await connectToAuth(
+        keepAliveInterval: const Duration(milliseconds: 15),
+        onAuthenticated: () {
+          disconnecting = client.disconnect();
+        },
+      );
+      client = c;
+      socket.pendingFlush = flushGate.future;
+
+      client.handlePacket(SSH_Message_Userauth_Success().encode());
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      final disconnectIndex = trace.indexWhere(
+        (line) =>
+            line.startsWith('-> ') && line.contains('SSH_Message_Disconnect'),
+      );
+      expect(disconnectIndex, greaterThanOrEqualTo(0));
+      expect(
+        trace.skip(disconnectIndex + 1).where((line) => line.startsWith('-> ')),
+        isEmpty,
+      );
+
+      flushGate.complete();
+      await disconnecting;
+      await expectLater(client.done, completes);
+    });
+
+    test('handles flush errors and concurrent close() safely', () async {
+      final (client1, _, socket1) = await connectToAuth();
+      client1.handlePacket(SSH_Message_Userauth_Success().encode());
+      await client1.authenticated;
+      socket1.flushError = StateError('broken pipe');
+
+      await expectLater(client1.disconnect(), completes);
+      expect(client1.isClosed, isTrue);
+      await expectLater(client1.done, completes);
+
+      final (client2, trace2, socket2) = await connectToAuth();
+      client2.handlePacket(SSH_Message_Userauth_Success().encode());
+      await client2.authenticated;
+      final flushGate = Completer<void>();
+      socket2.pendingFlush = flushGate.future;
+
+      final disconnecting = client2.disconnect();
+      await pumpEventQueue();
+      final writesAtFlush = socket2.writeCount;
+      client2.close();
+      flushGate.complete();
+
+      await expectLater(disconnecting, completes);
+      expect(client2.isClosed, isTrue);
+      expect(socket2.writeCount, writesAtFlush);
+      final disconnectIndex = trace2.indexWhere(
+        (line) =>
+            line.startsWith('-> ') && line.contains('SSH_Message_Disconnect'),
+      );
+      expect(
+        trace2
+            .skip(disconnectIndex + 1)
+            .where((line) => line.startsWith('-> ')),
+        isEmpty,
+      );
+    });
+
+    test(
+        'tolerates throwing printTrace and shares in-flight SSHTransport.disconnect()',
+        () async {
+      final socket = _RecordingSocket();
+      var throwOnDisconnectTrace = false;
+      final client = SSHClient(
+        socket,
+        username: 'demo',
+        keepAliveInterval: null,
+        onCheckHostKey: (_, __) => SSHHostkeyVerdict.accept,
+        printTrace: (line) {
+          if (throwOnDisconnectTrace &&
+              line != null &&
+              line.contains('SSH_Message_Disconnect')) {
+            throw StateError('trace logger failed');
+          }
+        },
+      )..transport.receivedVersion(TestKexServer.version);
+      addTearDown(client.close);
+
+      await TestKexServer().exchange(
+        client.transport,
+        signer: SigningKey.generate(),
+      );
+      client.handlePacket(SSH_Message_Service_Accept('ssh-userauth').encode());
+      await settle();
+      client.handlePacket(SSH_Message_Userauth_Success().encode());
+      await client.authenticated;
+
+      final flushGate = Completer<void>();
+      socket.pendingFlush = flushGate.future;
+      throwOnDisconnectTrace = true;
+
+      final writesBefore = socket.writeCount;
+      final clientDisconnecting = client.disconnect();
+      var secondTransportDone = false;
+      final secondTransportDisconnect = client.transport
+          .disconnect(
+            SSH_Message_Disconnect.fromReason(SSHDisconnectReason.byApplication)
+                .encode(),
+          )
+          .then((_) => secondTransportDone = true);
+      await pumpEventQueue();
+
+      // DISCONNECT packet was still written despite printTrace throwing, and
+      // the concurrent transport.disconnect() waits on the same flush.
+      expect(socket.writeCount, writesBefore + 1);
+      expect(secondTransportDone, isFalse);
+
+      flushGate.complete();
+      await Future.wait([clientDisconnecting, secondTransportDisconnect]);
+      expect(secondTransportDone, isTrue);
+      expect(client.isClosed, isTrue);
+      await expectLater(client.done, completes);
+    });
   });
 }
 
@@ -317,12 +703,19 @@ class _RecordingSocket implements SSHSocket {
   final _in = StreamController<Uint8List>();
   final _done = Completer<void>();
   int flushCount = 0;
+  int writeCount = 0;
+  Future<void>? pendingFlush;
+  Object? flushError;
+
+  void pushInbound(Uint8List data) {
+    if (!_in.isClosed) _in.add(data);
+  }
 
   @override
   Stream<Uint8List> get stream => _in.stream;
 
   @override
-  StreamSink<List<int>> get sink => _NullSink();
+  late final StreamSink<List<int>> sink = _CountingSink(() => writeCount++);
 
   @override
   Future<void> get done => _done.future;
@@ -342,19 +735,34 @@ class _RecordingSocket implements SSHSocket {
   @override
   Future<void> flush() async {
     flushCount++;
+    if (flushError case final error?) {
+      throw error;
+    }
+    final pending = pendingFlush;
+    if (pending != null) {
+      await pending;
+    }
   }
 }
 
-class _NullSink implements StreamSink<List<int>> {
+class _CountingSink implements StreamSink<List<int>> {
+  _CountingSink(this.onAdd);
+
+  final void Function() onAdd;
+
   @override
-  void add(List<int> data) {}
+  void add(List<int> data) {
+    onAdd();
+  }
 
   @override
   void addError(Object error, [StackTrace? stackTrace]) {}
 
   @override
   Future<void> addStream(Stream<List<int>> stream) async {
-    await for (final _ in stream) {}
+    await for (final _ in stream) {
+      onAdd();
+    }
   }
 
   @override

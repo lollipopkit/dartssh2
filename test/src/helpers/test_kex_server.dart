@@ -16,12 +16,14 @@ class TestKexServer {
 
   final Uint8List kexInit;
 
-  TestKexServer({List<String> hostKeyAlgorithms = const ['ssh-ed25519']})
-      : kexInit = SSH_Message_KexInit(
+  TestKexServer({
+    List<String> hostKeyAlgorithms = const ['ssh-ed25519'],
+    List<String> encryptionAlgorithms = const ['aes128-ctr'],
+  }) : kexInit = SSH_Message_KexInit(
           kexAlgorithms: [SSHKexType.x25519Rfc.name],
           serverHostKeyAlgorithms: hostKeyAlgorithms,
-          encryptionClientToServer: [SSHCipherType.aes128ctr.name],
-          encryptionServerToClient: [SSHCipherType.aes128ctr.name],
+          encryptionClientToServer: encryptionAlgorithms,
+          encryptionServerToClient: encryptionAlgorithms,
           macClientToServer: [SSHMacType.hmacSha256.name],
           macServerToClient: [SSHMacType.hmacSha256.name],
           compressionClientToServer: const ['none'],

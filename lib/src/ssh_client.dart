@@ -375,7 +375,12 @@ class SSHClient {
 
   void _startHandshakeTimer() {
     final handshakeTimeout = this.handshakeTimeout;
-    if (handshakeTimeout == null || _transportReady || isClosed) return;
+    if (handshakeTimeout == null ||
+        _transportReady ||
+        isClosed ||
+        _disconnecting) {
+      return;
+    }
     _handshakeTimeoutTimer?.cancel();
     _handshakeTimeoutTimer = Timer(handshakeTimeout, _handleHandshakeTimeout);
   }
@@ -492,7 +497,10 @@ class SSHClient {
   var _authGeneration = 0;
 
   bool _isAuthCurrent(int generation) =>
-      !isClosed && !_authenticated.isCompleted && generation == _authGeneration;
+      !isClosed &&
+      !_disconnecting &&
+      !_authenticated.isCompleted &&
+      generation == _authGeneration;
 
   final _signersLeft = Queue<SSHSigner>();
 
@@ -525,6 +533,10 @@ class SSHClient {
   SSHAuthMethod? _currentAuthMethod;
 
   var _transportReady = false;
+
+  var _disconnecting = false;
+
+  Future<void>? _disconnectFuture;
 
   /// A [Future] that completes when the client has authenticated, or
   /// completes with an error if the client could not authenticate.
@@ -970,6 +982,7 @@ class SSHClient {
     _handshakeTimeoutTimer = null;
     _authTimeoutTimer?.cancel();
     _authTimeoutTimer = null;
+    _keepAlive?.stop();
     _passwordSent = null;
     _passwordRefused = null;
     final error = SSHStateError('SSH client closed');
@@ -983,20 +996,54 @@ class SSHClient {
   /// peer sees a clean protocol-level teardown instead of inferring it from
   /// TCP closure (RFC 4253 §11.1).
   ///
-  /// Safe to call even if the transport has already died: any send or flush
-  /// failure falls through to [close].
-  Future<void> disconnect() async {
-    try {
-      if (!_transport.isClosed) {
-        _sendMessage(
-          SSH_Message_Disconnect.fromReason(SSHDisconnectReason.byApplication),
-        );
-        await _transport.flush();
-      }
-    } catch (_) {
-      // The transport may already be tearing down; close() below is enough.
-    } finally {
+  /// Safe to call even if the transport has already died or called
+  /// concurrently: any send or flush failure falls through to [close], and no
+  /// further packets are sent or processed after `SSH_MSG_DISCONNECT`.
+  Future<void> disconnect() => _disconnectFuture ??= _disconnect();
+
+  Future<void> _disconnect() async {
+    if (_transport.isClosed) {
       close();
+      return;
+    }
+    _disconnecting = true;
+    _handshakeTimeoutTimer?.cancel();
+    _handshakeTimeoutTimer = null;
+    _authTimeoutTimer?.cancel();
+    _authTimeoutTimer = null;
+    _keepAlive?.stop();
+    _passwordSent = null;
+    _passwordRefused = null;
+
+    try {
+      final disconnectMessage = SSH_Message_Disconnect.fromReason(
+        SSHDisconnectReason.byApplication,
+      );
+      try {
+        printTrace?.call('-> $socket: $disconnectMessage');
+      } catch (_) {
+        // Logging failures must not prevent protocol teardown.
+      }
+      final disconnectFuture = _transport.disconnect(
+        disconnectMessage.encode(),
+      );
+
+      // Tear down client-side state synchronously once DISCONNECT has been
+      // handed to the transport so active channels, pending waiters, and
+      // forwards fail immediately without sending post-DISCONNECT packets or
+      // waiting on a slow socket flush.
+      final error = SSHStateError('SSH client closed');
+      _terminatePendingOperations(error);
+      _closeRemoteForwards();
+      _closeChannels(error);
+
+      await disconnectFuture;
+    } catch (_) {
+      // Fall through to close() below so teardown always completes cleanly.
+    } finally {
+      try {
+        close();
+      } catch (_) {}
     }
   }
 
@@ -1047,6 +1094,7 @@ class SSHClient {
 
   void _handleTransportReady() {
     printDebug?.call('SSHClient._onTransportReady');
+    if (_disconnecting) return;
     _transportReady = true;
     _handshakeTimeoutTimer?.cancel();
     _handshakeTimeoutTimer = null;
@@ -1062,11 +1110,13 @@ class SSHClient {
     }
     if (_authenticationAsked) return;
     _authenticationAsked = true;
-    if (_transportReady && !_transport.isClosed) _beginAuthPhase();
+    if (_transportReady && !_transport.isClosed && !_disconnecting) {
+      _beginAuthPhase();
+    }
   }
 
   void _beginAuthPhase() {
-    if (_authPhaseStarted) return;
+    if (_authPhaseStarted || _disconnecting) return;
     _authPhaseStarted = true;
     _startAuthTimer();
     _requestAuthentication();
@@ -1074,7 +1124,12 @@ class SSHClient {
 
   void _startAuthTimer() {
     final authTimeout = this.authTimeout;
-    if (authTimeout == null || _authenticated.isCompleted || isClosed) return;
+    if (authTimeout == null ||
+        _authenticated.isCompleted ||
+        isClosed ||
+        _disconnecting) {
+      return;
+    }
     _authTimeoutTimer?.cancel();
     _authTimeoutTimer = Timer(authTimeout, _handleAuthTimeout);
   }
@@ -1141,6 +1196,7 @@ class SSHClient {
   bool get strictKex => _transport.strictKex;
 
   bool _handlePacket(Uint8List payload) {
+    if (_disconnecting) return true;
     return _dispatchMessage(payload);
   }
 
@@ -1164,12 +1220,16 @@ class SSHClient {
   }
 
   void _sendMessage(SSHMessage message) {
+    if (_disconnecting) {
+      throw SSHStateError('SSH client is disconnecting');
+    }
     printTrace?.call('-> $socket: $message');
     _transport.sendPacket(message.encode());
   }
 
   /// What a channel sends through: [_sendMessage], except that once the
-  /// transport has closed the message is dropped instead of throwing.
+  /// transport has closed (or disconnect has been sent) the message is dropped
+  /// instead of throwing.
   ///
   /// A channel outlives its transport by a moment — its upload loop can wake
   /// with data before the close reaches it, and destroying it sends EOF —
@@ -1179,13 +1239,15 @@ class SSHClient {
   /// the transport gone nothing can reach the far end anyway, and the channel
   /// reports its end through `done`.
   void _sendChannelMessage(SSHMessage message) {
-    if (_transport.isClosed) return;
+    if (_disconnecting || _transport.isClosed) return;
     _sendMessage(message);
   }
 
   void _catch(FutureOr<dynamic> Function() fn) {
     Future.sync(fn).catchError((e, st) {
-      _transport.closeWithError(SSHInternalError(e), st);
+      if (!_disconnecting) {
+        _transport.closeWithError(SSHInternalError(e), st);
+      }
     });
   }
 
@@ -1291,7 +1353,7 @@ class SSHClient {
   }
 
   void _handleUserauthSuccess() {
-    if (isClosed || _authenticated.isCompleted) return;
+    if (isClosed || _disconnecting || _authenticated.isCompleted) return;
     printTrace?.call('<- $socket: SSH_Message_Userauth_Success');
     printDebug?.call('SSHClient._handleUserauthSuccess');
     _authTimeoutTimer?.cancel();
@@ -1300,7 +1362,9 @@ class SSHClient {
     _passwordRefused = null;
     _authenticated.complete();
     onAuthenticated?.call();
-    _keepAlive?.start();
+    if (!isClosed && !_disconnecting) {
+      _keepAlive?.start();
+    }
   }
 
   void _handleHandshakeTimeout() {
@@ -1813,7 +1877,9 @@ class SSHClient {
     try {
       final binding = _transport.sessionBinding;
       if (binding != null) await agent.bind(binding, forwarding: false);
-      if (isClosed || _authenticated.isCompleted) return const [];
+      if (isClosed || _disconnecting || _authenticated.isCompleted) {
+        return const [];
+      }
       return await _asked(agent.identities);
     } catch (e) {
       printDebug?.call('SSHClient: the agent offers no keys: $e');
@@ -2115,7 +2181,7 @@ class SSHClient {
   }
 
   void _tryNextAuthMethod() {
-    if (isClosed || _authenticated.isCompleted) return;
+    if (isClosed || _disconnecting || _authenticated.isCompleted) return;
     printDebug?.call('SSHClient._tryNextAuthenticationMethod');
 
     if (_authAttempts >= maxAuthAttempts) {
