@@ -150,6 +150,15 @@ class SSHTransport {
   /// `true` if the connection is closed normally or due to an error.
   bool get isClosed => _doneCompleter.isCompleted;
 
+  var _disconnecting = false;
+
+  Future<void>? _disconnectFuture;
+
+  /// `true` once [disconnect] has initiated protocol teardown.
+  bool get isDisconnecting => _disconnecting;
+
+  bool get _isShuttingDown => isClosed || _disconnecting;
+
   /// Identification string sent by the other side. For example, "SSH-2.0-OpenSSH_7.4p1".
   /// May be `null` if the handshake has not yet completed.
   String? get remoteVersion => _remoteVersion;
@@ -404,7 +413,7 @@ class SSHTransport {
   static const _dataLimitForRekey = 1024 * 1024 * 1024;
 
   void sendPacket(Uint8List data) {
-    if (isClosed) {
+    if (_isShuttingDown) {
       throw SSHStateError('Transport is closed');
     }
 
@@ -413,6 +422,41 @@ class SSHTransport {
       return;
     }
 
+    _sendPacketRaw(data, allowSideEffects: true);
+  }
+
+  /// Sends a terminal `SSH_MSG_DISCONNECT` packet, stops reading/processing
+  /// inbound data and rekey timers, flushes the socket, and closes the
+  /// transport (RFC 4253 §11.1).
+  Future<void> disconnect(Uint8List disconnectPacket) {
+    final existing = _disconnectFuture;
+    if (existing != null) return existing;
+    if (isClosed) return Future.value();
+    return _disconnectFuture = _disconnect(disconnectPacket);
+  }
+
+  Future<void> _disconnect(Uint8List disconnectPacket) async {
+    _disconnecting = true;
+    _clearEphemeralKexSecrets();
+    _socketSubscription?.cancel();
+    _socketSubscription = null;
+    _reKeyTimer?.cancel();
+    _reKeyTimer = null;
+    _rekeyPendingPackets.clear();
+    _buffer.clear();
+    try {
+      _sendPacketRaw(disconnectPacket, allowSideEffects: false);
+      await flush();
+    } catch (_) {
+      // The socket may already be tearing down; close() below is enough.
+    } finally {
+      try {
+        close();
+      } catch (_) {}
+    }
+  }
+
+  void _sendPacketRaw(Uint8List data, {required bool allowSideEffects}) {
     final macType = _localMacType;
     final localCipherType = _localCipherType;
 
@@ -442,7 +486,7 @@ class SSHTransport {
         _sendAeadPacket(data, localCipherType!);
       }
       _localPacketSN.increase();
-      if (_bytesSent >= _dataLimitForRekey) {
+      if (allowSideEffects && _bytesSent >= _dataLimitForRekey) {
         _reKeyTimer?.cancel();
         _sendKexInit();
         _bytesSent = 0;
@@ -520,16 +564,18 @@ class SSHTransport {
 
     _localPacketSN.increase();
 
-    if (_bytesSent >= _dataLimitForRekey) {
+    if (allowSideEffects && _bytesSent >= _dataLimitForRekey) {
       _reKeyTimer?.cancel();
       _sendKexInit();
       _bytesSent = 0;
     }
 
-    if (!_kexInProgress &&
+    if (allowSideEffects &&
+        !_kexInProgress &&
         _encryptCipher != null &&
         (_localCipherType?.name.endsWith('-cbc') ?? false) &&
         data.isNotEmpty &&
+        data[0] != SSH_Message_Disconnect.messageId &&
         data[0] != SSH_Message_Ignore.messageId &&
         data[0] != SSH_Message_NewKeys.messageId &&
         _paddingRandom.nextInt(10) == 0) {
@@ -646,7 +692,7 @@ class SSHTransport {
 
   void closeWithError(SSHError error, [StackTrace? stackTrace]) {
     printDebug?.call('SSHTransport.closeWithError $error');
-    if (isClosed) return;
+    if (_isShuttingDown) return;
     _clearEphemeralKexSecrets();
     _held.clear();
     _socketSubscription?.cancel();
@@ -708,7 +754,11 @@ class SSHTransport {
           try {
             socket.sink.add(bytes);
           } catch (error, stackTrace) {
-            closeWithError(SSHSocketError(error), stackTrace);
+            if (_disconnecting) {
+              close();
+            } else {
+              closeWithError(SSHSocketError(error), stackTrace);
+            }
             if (!failed) {
               Error.throwWithStackTrace(error, stackTrace);
             }
@@ -731,6 +781,7 @@ class SSHTransport {
   }
 
   void _onSocketData(Uint8List data) {
+    if (_isShuttingDown) return;
     _buffer.add(data);
     _hasNewData = true;
     _scheduleProcessData();
@@ -738,12 +789,13 @@ class SSHTransport {
 
   void _onSocketError(Object error, StackTrace stackTrace) {
     printDebug?.call('SSHTransport._onSocketError($error)');
+    if (_isShuttingDown) return;
     closeWithError(SSHSocketError(error), stackTrace);
   }
 
   void _onSocketDone() {
     printDebug?.call('SSHTransport._onSocketDone');
-    if (isClosed) return;
+    if (_isShuttingDown) return;
     if (_isProcessingData && !_awaitingHostKeyCheck) {
       _socketDone = true;
       return;
@@ -752,7 +804,7 @@ class SSHTransport {
   }
 
   void _finishSocketDone() {
-    if (isClosed) return;
+    if (_isShuttingDown) return;
     // A server that turns a connection away says why in such a line
     // ("Exceeded MaxStartups"), and closes — sometimes without a trailing LF.
     if (_remoteVersion == null) {
@@ -770,7 +822,7 @@ class SSHTransport {
   }
 
   void _scheduleProcessData() {
-    if (_isProcessingData || isClosed) {
+    if (_isProcessingData || _isShuttingDown) {
       return;
     }
 
@@ -779,6 +831,7 @@ class SSHTransport {
     _hasNewData = false;
 
     _processDataAsync().catchError((error, stackTrace) {
+      if (_isShuttingDown) return;
       if (error is SSHError) {
         closeWithError(error, stackTrace);
       } else {
@@ -786,13 +839,13 @@ class SSHTransport {
       }
     }).whenComplete(() {
       _isProcessingData = false;
-      if (_buffer.isNotEmpty && !isClosed) {
+      if (_buffer.isNotEmpty && !_isShuttingDown) {
         if (_hasNewData || _buffer.length < lengthBefore) {
           _scheduleProcessData();
           return;
         }
       }
-      if (_socketDone && !isClosed) {
+      if (_socketDone && !_isShuttingDown) {
         _finishSocketDone();
       }
     });
@@ -924,7 +977,7 @@ class SSHTransport {
   Future<void> _processPackets() async {
     printDebug?.call('SSHTransport._processPackets');
 
-    while (_buffer.isNotEmpty && !isClosed) {
+    while (_buffer.isNotEmpty && !_isShuttingDown) {
       final payload = _consumePacket();
       if (payload == null) {
         break;
@@ -1860,7 +1913,7 @@ class SSHTransport {
 
   /// RFC 4251 Section 9.3.1
   void _sendIgnoreMessageIfNeeded() {
-    if (isClosed) return;
+    if (_isShuttingDown) return;
     if (_encryptCipher == null) return;
 
     // Check if the cipher is a CBC mode cipher
@@ -1877,6 +1930,7 @@ class SSHTransport {
   }
 
   Future<void> _handleMessage(Uint8List message) async {
+    if (_isShuttingDown) return;
     _bytesReceived += message.length;
 
     // Check if we need to rekey
@@ -2011,7 +2065,7 @@ class SSHTransport {
   }
 
   void _sendUnimplemented(int messageId) {
-    if (isClosed) return;
+    if (_isShuttingDown) return;
     final message = SSH_Message_Unimplemented(_remotePacketSN.value);
     printDebug?.call(
       'Unsupported SSH message $messageId at packet '
@@ -2262,7 +2316,7 @@ class SSHTransport {
         throw UnimplementedError('$_kexType');
     }
 
-    if (isClosed) {
+    if (_isShuttingDown) {
       _clearEphemeralKexSecrets();
       return;
     }
@@ -2324,7 +2378,7 @@ class SSHTransport {
         serverKexKey = message.ecdhPublicKey;
         clientKexKey = kex.publicKey;
         final secret = await kex.computeSecretAsync(message.ecdhPublicKey);
-        if (isClosed) {
+        if (_isShuttingDown) {
           secret.fillRange(0, secret.length, 0);
           return;
         }
@@ -2358,7 +2412,7 @@ class SSHTransport {
       throw UnimplementedError('$kex');
     }
 
-    if (isClosed) {
+    if (_isShuttingDown) {
       sharedSecretBytes?.fillRange(0, sharedSecretBytes.length, 0);
       return;
     }
@@ -2466,7 +2520,7 @@ class SSHTransport {
     // stream (e.g. a server sending KEX_REPLY + DISCONNECT + FIN) sets
     // `_socketDone` before we prompt for host key verification or send NEWKEYS.
     await Future<void>.microtask(() {});
-    if (isClosed) return;
+    if (_isShuttingDown) return;
 
     if (_socketDone) {
       // Peer already closed while computing KEX; do not complete readiness,
@@ -2474,7 +2528,7 @@ class SSHTransport {
       // already-buffered DISCONNECT first, advancing _remotePacketSN for the
       // KEX reply and each skipped packet so encrypted rekeys verify MACs
       // with the right sequence number.
-      while (_buffer.isNotEmpty && !isClosed) {
+      while (_buffer.isNotEmpty && !_isShuttingDown) {
         _remotePacketSN.increase();
         final next = _consumePacket();
         if (next == null || next.isEmpty) break;
@@ -2527,7 +2581,7 @@ class SSHTransport {
       _awaitingHostKeyCheck = false;
     }
     printDebug?.call('SSHTransport: host key verdict = $verdict');
-    if (isClosed) return;
+    if (_isShuttingDown) return;
     switch (verdict) {
       case SSHHostkeyVerdict.accept:
         break;
@@ -2611,7 +2665,7 @@ class SSHTransport {
 
     _kex =
         await SSHKexDH.createAsync(p: message.p, g: message.g, secretBits: 256);
-    if (isClosed) {
+    if (_isShuttingDown) {
       _clearEphemeralKexSecrets();
       return;
     }
@@ -2622,6 +2676,7 @@ class SSHTransport {
 
   /// Handles the NEWKEYS message, activating the remote decryption keys and flushing queued packets.
   Future<void> _handleMessageNewKeys(Uint8List message) async {
+    if (_isShuttingDown) return;
     printDebug?.call('SSHTransport._handleMessageNewKeys');
     printTrace?.call('<- $socket: SSH_Message_NewKeys');
 
@@ -2653,7 +2708,7 @@ class SSHTransport {
     // Reset the rekey timer.
     _reKeyTimer?.cancel();
     _reKeyTimer = Timer(_reKeyInterval, () {
-      if (!isClosed) {
+      if (!_isShuttingDown) {
         _sendKexInit();
       }
     });
@@ -2697,7 +2752,7 @@ class SSHTransport {
   /// by client code to refresh session keys when needed.
   void rekey() {
     printDebug?.call('SSHTransport.rekey');
-    if (isClosed || !_initialNewKeysDone || _kexInProgress) {
+    if (_isShuttingDown || !_initialNewKeysDone || _kexInProgress) {
       printDebug
           ?.call('Key exchange already in progress, ignoring rekey request');
       return;
