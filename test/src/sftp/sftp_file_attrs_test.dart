@@ -93,5 +93,25 @@ void main() {
       expect(attrs.isFile, isFalse);
       expect(attrs.type, SftpFileType.symbolicLink);
     });
+
+    test('omits uid/gid and atime/mtime flags when only one member is set', () {
+      for (final attrs in [
+        SftpFileAttrs(userID: 1000, size: 42),
+        SftpFileAttrs(groupID: 1000, size: 42),
+        SftpFileAttrs(accessTime: 1700000000, size: 42),
+        SftpFileAttrs(modifyTime: 1700000100, size: 42),
+      ]) {
+        final writer = SSHMessageWriter();
+        attrs.writeTo(writer);
+        final reader = SSHMessageReader(writer.takeBytes());
+        final decoded = SftpFileAttrs.readFrom(reader);
+        expect(reader.isDone, isTrue);
+        expect(decoded.size, 42);
+        expect(decoded.userID, isNull);
+        expect(decoded.groupID, isNull);
+        expect(decoded.accessTime, isNull);
+        expect(decoded.modifyTime, isNull);
+      }
+    });
   });
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -24,13 +25,18 @@ import 'package:dartssh2/src/ssh_client.dart';
 /// host that are easier to communicate with using HTTP. *Not* for communicating
 /// with API endpoints on the internet.
 class SSHHttpClient {
-  const SSHHttpClient(this.client);
+  const SSHHttpClient(this.client, {this.idleTimeout});
 
   final SSHClient client;
 
+  /// Maximum inactivity duration between chunks of a response before throwing
+  /// [TimeoutException]. Null (default) keeps reading unbounded.
+  final Duration? idleTimeout;
+
   /// Send a HTTP request to [uri] with the provided [method].
   SSHHttpClientRequest request(String method, Uri uri, bool body) {
-    final request = SSHHttpClientRequest._(client, method, uri, body);
+    final request =
+        SSHHttpClientRequest._(client, method, uri, body, idleTimeout);
     return request;
   }
 
@@ -92,8 +98,16 @@ class SSHHttpClientRequest {
   /// Whether or not the HTTP request has a body.
   bool get hasBody => _body != null;
 
-  SSHHttpClientRequest._(this.client, this.method, this.uri, bool body)
-      : _body = body ? BytesBuilder() : null;
+  /// See [SSHHttpClient.idleTimeout].
+  final Duration? idleTimeout;
+
+  SSHHttpClientRequest._(
+    this.client,
+    this.method,
+    this.uri,
+    bool body,
+    this.idleTimeout,
+  ) : _body = body ? BytesBuilder() : null;
 
   /// Write content into the body of the HTTP request.
   void write(Object? obj) {
@@ -140,7 +154,11 @@ class SSHHttpClientRequest {
 
     final socket = await client.forwardLocal(uri.host, uri.port);
     socket.sink.add(buffer.toString().codeUnits);
-    return SSHHttpClientResponse.from(socket);
+    return SSHHttpClientResponse.from(
+      socket,
+      method: method,
+      idleTimeout: idleTimeout,
+    );
   }
 }
 
@@ -404,7 +422,15 @@ class SSHHttpClientResponse {
 
   /// Creates an instance of [SSHHttpClientResponse] that contains the response
   /// sent by the HTTP server over [socket].
-  static Future<SSHHttpClientResponse> from(SSHSocket socket) async {
+  ///
+  /// [method] identifies the request method so `HEAD` responses are treated as
+  /// bodyless regardless of framing headers. [idleTimeout] bounds inactivity
+  /// between received chunks.
+  static Future<SSHHttpClientResponse> from(
+    SSHSocket socket, {
+    String? method,
+    Duration? idleTimeout,
+  }) async {
     int? statusCode;
     String? reasonPhrase;
     final body = StringBuffer();
@@ -412,7 +438,8 @@ class SSHHttpClientResponse {
 
     var inHeader = false;
     var inBody = false;
-    var contentLength = 0;
+    // -1 means no Content-Length header was present; read until EOF.
+    var contentLength = -1;
     var contentRead = 0;
     var finished = false;
 
@@ -425,6 +452,8 @@ class SSHHttpClientResponse {
     var currentChunkSize = 0;
 
     void processLine(String line, int bytesRead, LineDecoder decoder) {
+      if (finished) return;
+
       final normalizedLine = line.trimRight();
       if (inBody) {
         if (chunked) {
@@ -494,7 +523,29 @@ class SSHHttpClientResponse {
         }
       } else if (inHeader) {
         if (normalizedLine.trim().isEmpty) {
+          final code = statusCode;
+          // RFC 9110 §15.2: interim 1xx responses other than 101 Switching
+          // Protocols are followed by another response; discard them and
+          // keep reading until the final response.
+          if (code != null && code >= 100 && code < 200 && code != 101) {
+            statusCode = null;
+            reasonPhrase = null;
+            headers.clear();
+            contentLength = -1;
+            inHeader = false;
+            inBody = false;
+            return;
+          }
+
           inBody = true;
+
+          // RFC 9110 §6.4.1 and RFC 9112 §6.3: 101, 204, 304, and HEAD
+          // responses never carry a body.
+          if (_responseHasNoBody(code, method)) {
+            finished = true;
+            return;
+          }
+
           // Decide body framing.
           final te = headers[SSHHttpHeaders.transferEncodingHeader]
               ?.join(',')
@@ -548,22 +599,28 @@ class SSHHttpClientResponse {
 
     final lineDecoder = LineDecoder.withCallback(processLine);
 
-    await for (final chunk in socket.stream) {
-      lineDecoder.add(chunk);
-      if (finished) break;
-      if (!chunked) {
-        if (inHeader && inBody && contentLength >= 0) {
-          if ((contentRead + lineDecoder.bufferedBytes) >= contentLength) {
-            break;
+    final responseStream = idleTimeout == null
+        ? socket.stream
+        : socket.stream.timeout(idleTimeout);
+
+    try {
+      await for (final chunk in responseStream) {
+        lineDecoder.add(chunk);
+        if (finished) break;
+        if (!chunked) {
+          if (inHeader && inBody && contentLength >= 0) {
+            if ((contentRead + lineDecoder.bufferedBytes) >= contentLength) {
+              break;
+            }
           }
         }
       }
-    }
-
-    try {
       lineDecoder.close();
     } finally {
-      socket.close();
+      // SSHHttpClient never reuses connections; destroy immediately tears down
+      // the underlying forwarded channel even when the peer stalls or leaves
+      // the stream open (e.g. idleTimeout, parse error, or bodyless response).
+      socket.destroy();
     }
 
     // try {
@@ -592,6 +649,41 @@ class SSHHttpClientResponse {
       body: body.toString(),
     );
   }
+}
+
+bool _responseHasNoBody(int? statusCode, String? method) {
+  if (method == 'HEAD') return true;
+  return statusCode == 101 || statusCode == 204 || statusCode == 304;
+}
+
+Uri _parseHostHeaderUri(String val) {
+  final hasScheme = RegExp(r'^[a-zA-Z][a-zA-Z0-9+\-.]*://').hasMatch(val);
+  return Uri.parse(hasScheme ? val : '//$val');
+}
+
+/// Extracts an explicitly supplied port from a `Host` header value before
+/// [Uri.parse] normalizes scheme default ports (such as `:80` on `http://`).
+int? _parseHostHeaderExplicitPort(String val) {
+  final trimmed = val.trim();
+  final schemeEnd = trimmed.indexOf('://');
+  var authority = schemeEnd >= 0 ? trimmed.substring(schemeEnd + 3) : trimmed;
+  final pathStart = authority.indexOf(RegExp(r'[/?#]'));
+  if (pathStart >= 0) {
+    authority = authority.substring(0, pathStart);
+  }
+  final at = authority.lastIndexOf('@');
+  if (at >= 0) {
+    authority = authority.substring(at + 1);
+  }
+  if (authority.startsWith('[')) {
+    final bracketEnd = authority.indexOf(']');
+    if (bracketEnd < 0 || bracketEnd + 1 >= authority.length) return null;
+    if (authority[bracketEnd + 1] != ':') return null;
+    return int.tryParse(authority.substring(bracketEnd + 2));
+  }
+  final colon = authority.lastIndexOf(':');
+  if (colon < 0) return null;
+  return int.tryParse(authority.substring(colon + 1));
 }
 
 class _SSHHttpClientResponseHeaders implements SSHHttpHeaders {
@@ -688,7 +780,7 @@ class _SSHHttpClientResponseHeaders implements SSHHttpHeaders {
   String? get host {
     final val = value(SSHHttpHeaders.hostHeader);
     if (val != null) {
-      return Uri.parse(val).host;
+      return _parseHostHeaderUri(val).host;
     }
     return null;
   }
@@ -729,7 +821,7 @@ class _SSHHttpClientResponseHeaders implements SSHHttpHeaders {
   int? get port {
     final val = value(SSHHttpHeaders.hostHeader);
     if (val != null) {
-      return Uri.parse(val).port;
+      return _parseHostHeaderExplicitPort(val);
     }
     return null;
   }

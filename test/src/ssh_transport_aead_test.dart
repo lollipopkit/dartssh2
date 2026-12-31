@@ -41,7 +41,7 @@ void main() {
       sshCryptoBackend = backend;
       final out = _CaptureSSHSocket();
       final tx = keyed(out, local: true);
-      for (final n in [2, 3, 4]) {
+      for (final n in [250, 251, 252]) {
         tx.sendPacket(Uint8List.fromList([n, n]));
       }
       // Made once, where the key was derived; every packet sealed through it.
@@ -57,12 +57,13 @@ void main() {
         onPacket: received.complete,
       )
         ..receivedVersion('SSH-2.0-test')
-        ..serverCipherType = cipherType
+        ..remoteCipherType = cipherType
         ..remoteAeadKey = tx.localCipherKey
         ..remoteAeadFixedNonce = tx.localIV;
       // After the identification line: the first of the three packets.
       inbound.addIncomingBytes(out.packets[out.packets.length - 3]);
-      expect(await received.future.timeout(const Duration(seconds: 2)), [2, 2]);
+      expect(await received.future.timeout(const Duration(seconds: 2)),
+          [250, 250]);
       tx.close();
       rx.close();
     });
@@ -80,7 +81,7 @@ void main() {
         out,
         algorithms: const SSHAlgorithms(cipher: [cipherType]),
       )
-        ..clientCipherType = cipherType
+        ..localCipherType = cipherType
         ..localCipherKey = rx.remoteCipherKey
         ..localIV = rx.remoteIV
         ..kexInProgress = false
@@ -105,7 +106,7 @@ void main() {
         out,
         algorithms: const SSHAlgorithms(cipher: [cipherType]),
       )
-        ..clientCipherType = cipherType
+        ..localCipherType = cipherType
         ..localCipherKey = rx.remoteCipherKey
         ..localIV = rx.remoteIV
         ..kexInProgress = false
@@ -165,7 +166,7 @@ void main() {
             ),
           );
 
-          sender.clientCipherType = cipherType;
+          sender.localCipherType = cipherType;
           sender.localCipherKey = key;
           sender.localIV = iv;
           sender.kexInProgress = false;
@@ -192,7 +193,7 @@ void main() {
           );
 
           receiver.receivedVersion('SSH-2.0-test');
-          receiver.serverCipherType = cipherType;
+          receiver.remoteCipherType = cipherType;
           receiver.remoteAeadKey = key;
           receiver.remoteAeadFixedNonce = iv;
 
@@ -226,7 +227,7 @@ void main() {
         ),
       );
 
-      sender.clientCipherType = SSHCipherType.aes128gcm;
+      sender.localCipherType = SSHCipherType.aes128gcm;
       sender.localCipherKey = key;
       sender.localIV = iv;
       sender.kexInProgress = false;
@@ -256,7 +257,7 @@ void main() {
       );
 
       receiver.receivedVersion('SSH-2.0-test');
-      receiver.serverCipherType = SSHCipherType.aes128gcm;
+      receiver.remoteCipherType = SSHCipherType.aes128gcm;
       receiver.remoteAeadKey = key;
       receiver.remoteAeadFixedNonce = iv;
 
@@ -293,7 +294,7 @@ void main() {
           ),
         );
 
-        sender.clientCipherType = cipherType;
+        sender.localCipherType = cipherType;
         sender.localCipherKey = key;
         sender.localIV = iv;
         sender.kexInProgress = false;
@@ -311,7 +312,7 @@ void main() {
         );
 
         receiver.receivedVersion('SSH-2.0-test');
-        receiver.serverCipherType = cipherType;
+        receiver.remoteCipherType = cipherType;
         receiver.remoteAeadKey = key;
         receiver.remoteAeadFixedNonce = iv;
 
@@ -354,14 +355,14 @@ void main() {
         final transport = SSHTransport(socket);
 
         transport.receivedVersion('SSH-2.0-test');
-        transport.serverCipherType = cipherType;
+        transport.remoteCipherType = cipherType;
         transport.remoteAeadKey = Uint8List(cipherType.keySize);
         transport.remoteAeadFixedNonce = Uint8List(cipherType.ivSize);
 
         final resultNoHeader = transport.consumeAeadPacket(cipherType);
         expect(resultNoHeader, isNull);
 
-        transport.buffer.add(Uint8List.fromList([0, 0, 0, 20, 1, 2, 3]));
+        transport.buffer.add(Uint8List.fromList([0, 0, 0, 32, 1, 2, 3]));
 
         final resultPartial = transport.consumeAeadPacket(cipherType);
         expect(resultPartial, isNull);

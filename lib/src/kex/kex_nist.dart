@@ -1,11 +1,10 @@
 import 'dart:typed_data';
 
 import 'package:dartssh2/src/algorithm/ssh_crypto_backend.dart';
+import 'package:dartssh2/src/kex/private_scalar.dart';
 import 'package:dartssh2/src/ssh_errors.dart';
 import 'package:dartssh2/src/ssh_kex.dart';
 import 'package:dartssh2/src/utils/bigint.dart';
-import 'package:dartssh2/src/utils/compute.dart';
-import 'package:dartssh2/src/utils/list.dart';
 import 'package:pointycastle/ecc/curves/secp256r1.dart';
 import 'package:pointycastle/ecc/curves/secp384r1.dart';
 import 'package:pointycastle/ecc/curves/secp521r1.dart';
@@ -50,57 +49,15 @@ class SSHKexNist implements SSHKexECDH {
   /// SSH curve identifier (`nistp256`, `nistp384`, `nistp521`).
   String get sshCurveId => _sshCurveIdByCurve(curve);
 
-  SSHKexNist({
-    required this.curve,
-    required this.secretBits,
+  factory SSHKexNist({
+    required ECDomainParameters curve,
+    required int secretBits,
     SSHCryptoBackend? backend,
-  }) : _backend = backend ?? sshCryptoBackend {
-    final key = _generatePrivateKey();
-    _privateKey = key;
-    _privateKeyBytes = _bigIntToFixedBytes(key, secretByteLength);
-    final c = curve.G * key;
-    publicKey = c!.getEncoded(false);
-  }
-
-  SSHKexNist._({
-    required this.curve,
-    required this.secretBits,
-    required BigInt privateKey,
-    required Uint8List privateKeyBytes,
-    required this.publicKey,
-    SSHCryptoBackend? backend,
-  })  : _privateKey = privateKey,
-        _privateKeyBytes = privateKeyBytes,
-        _backend = backend;
-
-  SSHKexNist.p256({SSHCryptoBackend? backend})
-      : this(curve: ECCurve_secp256r1(), secretBits: 256, backend: backend);
-
-  SSHKexNist.p384({SSHCryptoBackend? backend})
-      : this(curve: ECCurve_secp384r1(), secretBits: 384, backend: backend);
-
-  SSHKexNist.p521({SSHCryptoBackend? backend})
-      : this(curve: ECCurve_secp521r1(), secretBits: 521, backend: backend);
-
-  static Future<SSHKexNist> p256Async({SSHCryptoBackend? backend}) =>
-      createAsync('p256', backend: backend);
-
-  static Future<SSHKexNist> p384Async({SSHCryptoBackend? backend}) =>
-      createAsync('p384', backend: backend);
-
-  static Future<SSHKexNist> p521Async({SSHCryptoBackend? backend}) =>
-      createAsync('p521', backend: backend);
-
-  static Future<SSHKexNist> createAsync(
-    String curveName, {
-    SSHCryptoBackend? backend,
-  }) async {
-    final curve = _getCurveByName(curveName);
-    final secretBits = _getSecretBitsByName(curveName);
-    final sshCurve = _sshCurveIdByName(curveName);
+  }) {
     final width = (secretBits + 7) ~/ 8;
     final pinned = backend ?? sshCryptoBackend;
-    final native = pinned?.ecdhKeyPair(sshCurve);
+    final sshCurve = pinned == null ? null : _trySshCurveIdByCurve(curve);
+    final native = sshCurve == null ? null : pinned?.ecdhKeyPair(sshCurve);
     if (native != null) {
       final (privBytes, pubBytes) = native;
       final expectedPubLen = 1 + 2 * width;
@@ -122,15 +79,66 @@ class SSHKexNist implements SSHKexECDH {
         backend: pinned,
       );
     }
-    final (privateKey, publicKey) =
-        await sshCompute(_computeNistKeyPair, curveName);
+    final key = generateEcPrivateScalar(curve.n);
+    final c = curve.G * key;
     return SSHKexNist._(
       curve: curve,
       secretBits: secretBits,
-      privateKey: privateKey,
-      privateKeyBytes: _bigIntToFixedBytes(privateKey, width),
-      publicKey: publicKey,
+      privateKey: key,
+      privateKeyBytes: _bigIntToFixedBytes(key, width),
+      publicKey: c!.getEncoded(false),
       backend: pinned,
+    );
+  }
+
+  SSHKexNist._({
+    required this.curve,
+    required this.secretBits,
+    required BigInt privateKey,
+    required Uint8List privateKeyBytes,
+    required this.publicKey,
+    SSHCryptoBackend? backend,
+  })  : _privateKey = privateKey,
+        _privateKeyBytes = privateKeyBytes,
+        _backend = backend;
+
+  factory SSHKexNist.p256({SSHCryptoBackend? backend}) => SSHKexNist(
+        curve: ECCurve_secp256r1(),
+        secretBits: 256,
+        backend: backend,
+      );
+
+  factory SSHKexNist.p384({SSHCryptoBackend? backend}) => SSHKexNist(
+        curve: ECCurve_secp384r1(),
+        secretBits: 384,
+        backend: backend,
+      );
+
+  factory SSHKexNist.p521({SSHCryptoBackend? backend}) => SSHKexNist(
+        curve: ECCurve_secp521r1(),
+        secretBits: 521,
+        backend: backend,
+      );
+
+  static Future<SSHKexNist> p256Async({SSHCryptoBackend? backend}) =>
+      createAsync('p256', backend: backend);
+
+  static Future<SSHKexNist> p384Async({SSHCryptoBackend? backend}) =>
+      createAsync('p384', backend: backend);
+
+  static Future<SSHKexNist> p521Async({SSHCryptoBackend? backend}) =>
+      createAsync('p521', backend: backend);
+
+  /// Runs synchronously without isolate spawn overhead. Kept async for caller
+  /// compatibility.
+  static Future<SSHKexNist> createAsync(
+    String curveName, {
+    SSHCryptoBackend? backend,
+  }) async {
+    return SSHKexNist(
+      curve: _getCurveByName(curveName),
+      secretBits: _getSecretBitsByName(curveName),
+      backend: backend,
     );
   }
 
@@ -144,12 +152,8 @@ class SSHKexNist implements SSHKexECDH {
 
   /// Compute shared secret as an integer (RFC 5656 standalone ECDH).
   @override
-  BigInt computeSecret(Uint8List remotePubilcKey) {
-    final key = _privateKey;
-    if (_cleared || key == null) {
-      throw StateError('ECDH key exchange secrets have already been cleared');
-    }
-    return _computeNistSecretSync(curve, key, remotePubilcKey);
+  BigInt computeSecret(Uint8List remotePublicKey) {
+    return decodeBigIntWithSign(1, _computeRawSecretSync(remotePublicKey));
   }
 
   Future<BigInt> computeSecretAsync(Uint8List remotePublicKey) async {
@@ -166,39 +170,34 @@ class SSHKexNist implements SSHKexECDH {
   /// `mlkem1024nistp384-sha384`), which hash the fixed-width byte array rather
   /// than an mpint.
   Future<Uint8List> computeRawSecretAsync(Uint8List remotePublicKey) async {
+    return _computeRawSecretSync(remotePublicKey);
+  }
+
+  Uint8List _computeRawSecretSync(Uint8List remotePublicKey) {
     final key = _privateKey;
     if (_cleared || key == null) {
       throw StateError('ECDH key exchange secrets have already been cleared');
     }
     final width = secretByteLength;
     _validatePeerPointEncoding(remotePublicKey, width);
-    final native = _backend?.ecdhSharedSecret(
-      sshCurveId,
-      _privateKeyBytes,
-      remotePublicKey,
-    );
+    final sshCurve = _backend == null ? null : _trySshCurveIdByCurve(curve);
+    final native = sshCurve == null
+        ? null
+        : _backend?.ecdhSharedSecret(
+            sshCurve,
+            _privateKeyBytes,
+            remotePublicKey,
+          );
     if (native != null) {
       if (native.length != width) {
         throw SSHHandshakeError(
-          '$sshCurveId shared secret must be $width bytes, got ${native.length}',
+          '$sshCurve shared secret must be $width bytes, got ${native.length}',
         );
       }
       return native;
     }
-    final curveName = _getNameByCurve(curve);
-    final secret = await sshCompute(
-      _computeNistSecret,
-      (curveName, key, remotePublicKey),
-    );
+    final secret = _computeNistSecretSync(curve, key, remotePublicKey);
     return _bigIntToFixedBytes(secret, width);
-  }
-
-  BigInt _generatePrivateKey() {
-    late BigInt x;
-    do {
-      x = decodeBigIntWithSign(1, randomBytes(secretByteLength)) % curve.n;
-    } while (x == BigInt.zero);
-    return x;
   }
 }
 
@@ -287,53 +286,13 @@ int _getSecretBitsByName(String name) {
   }
 }
 
-String _sshCurveIdByName(String name) {
-  switch (name) {
-    case 'p256':
-      return 'nistp256';
-    case 'p384':
-      return 'nistp384';
-    case 'p521':
-      return 'nistp521';
-    default:
-      throw ArgumentError('Unknown curve name: $name');
-  }
-}
-
-String _getNameByCurve(ECDomainParameters curve) {
-  if (curve is ECCurve_secp256r1) return 'p256';
-  if (curve is ECCurve_secp384r1) return 'p384';
-  if (curve is ECCurve_secp521r1) return 'p521';
-  throw ArgumentError('Unknown curve type: $curve');
+String? _trySshCurveIdByCurve(ECDomainParameters curve) {
+  if (curve is ECCurve_secp256r1) return 'nistp256';
+  if (curve is ECCurve_secp384r1) return 'nistp384';
+  if (curve is ECCurve_secp521r1) return 'nistp521';
+  return null;
 }
 
 String _sshCurveIdByCurve(ECDomainParameters curve) =>
-    _sshCurveIdByName(_getNameByCurve(curve));
-
-(BigInt, Uint8List) _computeNistKeyPair(String curveName) {
-  final curve = _getCurveByName(curveName);
-  final secretBits = _getSecretBitsByName(curveName);
-
-  late BigInt x;
-  do {
-    x = decodeBigIntWithSign(
-          1,
-          randomBytes((secretBits + 7) ~/ 8),
-        ) %
-        curve.n;
-  } while (x == BigInt.zero);
-
-  final c = curve.G * x;
-  final publicKey = c!.getEncoded(false);
-
-  return (x, publicKey);
-}
-
-BigInt _computeNistSecret((String, BigInt, Uint8List) args) {
-  final curveName = args.$1;
-  final privateKey = args.$2;
-  final remotePublicKey = args.$3;
-
-  final curve = _getCurveByName(curveName);
-  return _computeNistSecretSync(curve, privateKey, remotePublicKey);
-}
+    _trySshCurveIdByCurve(curve) ??
+    (throw ArgumentError('Unknown curve type: $curve'));

@@ -396,18 +396,12 @@ void main() {
       final read2 = SftpReadPacket.decode(await harness.nextOutgoingPacket());
       expect(retry.offset, 2);
       expect(retry.length, 2);
+      // Short replies below _kMinReadSize (512B) do not shrink later reads.
       expect(read2.offset, 4);
-      expect(read2.length, 2);
+      expect(read2.length, 4);
 
       harness.sendResponsePacket(
-        SftpDataPacket(read2.requestId, Uint8List.fromList('EF'.codeUnits)),
-      );
-      final read3 = SftpReadPacket.decode(await harness.nextOutgoingPacket());
-      expect(read3.offset, 6);
-      expect(read3.length, 2);
-
-      harness.sendResponsePacket(
-        SftpDataPacket(read3.requestId, Uint8List.fromList('GH'.codeUnits)),
+        SftpDataPacket(read2.requestId, Uint8List.fromList('EFGH'.codeUnits)),
       );
       harness.sendResponsePacket(
         SftpDataPacket(retry.requestId, Uint8List.fromList('CD'.codeUnits)),
@@ -544,18 +538,12 @@ void main() {
         final read2 = SftpReadPacket.decode(await harness.nextOutgoingPacket());
         expect(retry.offset, 2);
         expect(retry.length, 2);
+        // Short replies below _kMinReadSize (512B) do not shrink later reads.
         expect(read2.offset, 4);
-        expect(read2.length, 2);
+        expect(read2.length, 4);
 
         harness.sendResponsePacket(
-          SftpDataPacket(read2.requestId, Uint8List.fromList('EF'.codeUnits)),
-        );
-        final read3 = SftpReadPacket.decode(await harness.nextOutgoingPacket());
-        expect(read3.offset, 6);
-        expect(read3.length, 2);
-
-        harness.sendResponsePacket(
-          SftpDataPacket(read3.requestId, Uint8List.fromList('GH'.codeUnits)),
+          SftpDataPacket(read2.requestId, Uint8List.fromList('EFGH'.codeUnits)),
         );
         harness.sendResponsePacket(
           SftpDataPacket(retry.requestId, Uint8List.fromList('CD'.codeUnits)),
@@ -1152,6 +1140,432 @@ void main() {
       await renameFuture;
       harness.dispose();
     });
+
+    test('short read < 512B does not shrink later reads; >= 512B clamps (#203)',
+        () async {
+      Future<List<int>> recordLengths(int firstReplyLength) async {
+        final harness = _SftpHarness();
+        await harness.nextOutgoingPacket();
+        harness.sendResponsePacket(SftpVersionPacket(3));
+        await harness.client.handshake;
+
+        final fileFuture = harness.client.open('/tmp/f');
+        final open = SftpOpenPacket.decode(await harness.nextOutgoingPacket());
+        harness.sendResponsePacket(
+          SftpHandlePacket(open.requestId, Uint8List.fromList([1])),
+        );
+        final file = await fileFuture;
+
+        final lengths = <int>[];
+        var first = true;
+        final sub = harness.outgoingPackets.listen((payload) {
+          if (payload[0] != SftpReadPacket.packetType) return;
+          final read = SftpReadPacket.decode(payload);
+          lengths.add(read.length);
+          final replyLen = first ? firstReplyLength : read.length;
+          first = false;
+          harness.sendResponsePacket(
+            SftpDataPacket(read.requestId, Uint8List(replyLen)),
+          );
+        });
+
+        final totalLength = 8192 * 3;
+        final builder = BytesBuilder(copy: false);
+        await for (final chunk in file.read(
+          length: totalLength,
+          chunkSize: 8192,
+          maxPendingRequests: 2,
+        )) {
+          builder.add(chunk);
+        }
+        expect(builder.length, totalLength);
+        await sub.cancel();
+        harness.dispose();
+        return lengths;
+      }
+
+      // Single 1-byte hiccup retries the remaining 8191 bytes and keeps 8192.
+      final tiny = await recordLengths(1);
+      expect(tiny, [8192, 8191, 8192, 8192]);
+
+      // A 4096-byte short reply (>= 512B) clamps subsequent reads to 4096.
+      final large = await recordLengths(4096);
+      expect(large, [8192, 4096, 4096, 4096, 4096, 4096]);
+    });
+
+    test('rejects oversized SFTP read data reply (#203)', () async {
+      final harness = _SftpHarness();
+      await harness.nextOutgoingPacket();
+      harness.sendResponsePacket(SftpVersionPacket(3));
+      await harness.client.handshake;
+
+      final fileFuture = harness.client.open('/tmp/f');
+      final open = SftpOpenPacket.decode(await harness.nextOutgoingPacket());
+      harness.sendResponsePacket(
+        SftpHandlePacket(open.requestId, Uint8List.fromList([1])),
+      );
+      final file = await fileFuture;
+
+      final readFuture = file.readBytes(length: 4);
+      final read = SftpReadPacket.decode(await harness.nextOutgoingPacket());
+      harness.sendResponsePacket(
+        SftpDataPacket(read.requestId, Uint8List(5)),
+      );
+
+      await expectLater(readFuture, throwsA(isA<SftpError>()));
+      harness.dispose();
+    });
+
+    test('enforces 256 KiB incoming and outgoing SFTP packet limits (#215)',
+        () async {
+      const limit = 256 * 1024;
+
+      // Incoming packet at exact limit succeeds; limit + 1 fails & destroys.
+      final harness = _SftpHarness();
+      await harness.nextOutgoingPacket();
+      final atLimit = Uint8List(limit)..[0] = 0xff;
+      harness.sendResponsePayload(atLimit);
+      harness.sendResponsePacket(SftpVersionPacket(3));
+      await expectLater(harness.client.handshake, completes);
+
+      final openFuture = harness.client.open('/tmp/f');
+      await harness.nextOutgoingPacket();
+      final openExpect = expectLater(
+        openFuture,
+        throwsA(
+          isA<SftpError>().having(
+            (e) => e.message,
+            'message',
+            contains('${limit + 1} bytes'),
+          ),
+        ),
+      );
+      harness.sendResponseLength(limit + 1);
+      await openExpect;
+      await expectLater(harness.channelDone, completes);
+      harness.dispose();
+
+      // Outgoing packet over limit is rejected without sending on channel.
+      final outHarness = _SftpHarness();
+      await outHarness.nextOutgoingPacket();
+      outHarness.sendResponsePacket(SftpVersionPacket(3));
+      await outHarness.client.handshake;
+      final dataPacketsBefore = outHarness.outgoingMessages
+          .whereType<SSH_Message_Channel_Data>()
+          .length;
+      final hugePath = 'x' * limit;
+
+      await expectLater(
+        outHarness.client.stat(hugePath),
+        throwsA(
+          isA<SftpError>().having(
+            (e) => e.message,
+            'message',
+            contains('Outgoing SFTP packet is too large'),
+          ),
+        ),
+      );
+      expect(
+        outHarness.outgoingMessages
+            .whereType<SSH_Message_Channel_Data>()
+            .length,
+        dataPacketsBefore,
+      );
+      await expectLater(outHarness.channelDone, completes);
+      outHarness.dispose();
+    });
+
+    test(
+        'writeBytes bounds concurrency, drains on error, and validates args (#237)',
+        () async {
+      final harness = _SftpHarness();
+      await harness.nextOutgoingPacket();
+      harness.sendResponsePacket(SftpVersionPacket(3));
+      await harness.client.handshake;
+
+      final fileFuture = harness.client.open('/tmp/f');
+      final open = SftpOpenPacket.decode(await harness.nextOutgoingPacket());
+      harness.sendResponsePacket(
+        SftpHandlePacket(open.requestId, Uint8List.fromList([1])),
+      );
+      final file = await fileFuture;
+
+      await expectLater(
+        file.writeBytes(Uint8List(1), offset: -1),
+        throwsArgumentError,
+      );
+      await expectLater(
+        file.writeBytes(Uint8List(1), chunkSize: 0),
+        throwsArgumentError,
+      );
+      await expectLater(
+        file.writeBytes(Uint8List(1), maxPendingRequests: 0),
+        throwsArgumentError,
+      );
+
+      final sentWrites = <SftpWritePacket>[];
+      final sub = harness.outgoingPackets.listen((payload) {
+        if (payload[0] == SftpWritePacket.packetType) {
+          sentWrites.add(SftpWritePacket.decode(payload));
+        }
+      });
+
+      final writeFuture = file.writeBytes(
+        Uint8List.fromList([1, 2, 3, 4, 5]),
+        chunkSize: 1,
+        maxPendingRequests: 2,
+      );
+      await pumpEventQueue();
+      expect(sentWrites, hasLength(2));
+      expect(sentWrites.map((w) => w.offset), [0, 1]);
+
+      // Fail first write: must stop scheduling further writes and drain second.
+      harness.sendResponsePacket(
+        SftpStatusPacket(
+          requestId: sentWrites[0].requestId,
+          code: SftpStatusCode.failure,
+          message: 'disk full',
+        ),
+      );
+      await pumpEventQueue();
+      expect(sentWrites, hasLength(2));
+
+      final errExpect =
+          expectLater(writeFuture, throwsA(isA<SftpStatusError>()));
+      harness.sendResponsePacket(
+        SftpStatusPacket(
+          requestId: sentWrites[1].requestId,
+          code: SftpStatusCode.ok,
+          message: 'ok',
+        ),
+      );
+      await errExpect;
+      expect(sentWrites, hasLength(2));
+
+      await sub.cancel();
+      harness.dispose();
+    });
+
+    test('SftpFileWriter pause is not overridden by write ACKs (#237)',
+        () async {
+      final harness = _SftpHarness();
+      await harness.nextOutgoingPacket();
+      harness.sendResponsePacket(SftpVersionPacket(3));
+      await harness.client.handshake;
+
+      final fileFuture = harness.client.open('/tmp/f');
+      final open = SftpOpenPacket.decode(await harness.nextOutgoingPacket());
+      harness.sendResponsePacket(
+        SftpHandlePacket(open.requestId, Uint8List.fromList([1])),
+      );
+      final file = await fileFuture;
+
+      final source = StreamController<Uint8List>();
+      final writer = file.write(
+        source.stream,
+        chunkSize: 4,
+        maxPendingRequests: 2,
+      );
+
+      source.add(Uint8List.fromList('AAAA'.codeUnits));
+      final write1 = SftpWritePacket.decode(await harness.nextOutgoingPacket());
+
+      writer.pause();
+      expect(source.isPaused, isTrue);
+
+      // ACK for write1 must NOT unpause the user-paused stream.
+      harness.sendResponsePacket(
+        SftpStatusPacket(
+          requestId: write1.requestId,
+          code: SftpStatusCode.ok,
+          message: 'ok',
+        ),
+      );
+      await pumpEventQueue();
+      expect(source.isPaused, isTrue);
+
+      writer.resume();
+      expect(source.isPaused, isFalse);
+
+      await source.close();
+      await writer.done;
+      expect(writer.progress, 4);
+      harness.dispose();
+    });
+
+    test('SftpFileWriter ignores empty chunks without failing upload',
+        () async {
+      final harness = _SftpHarness();
+      await harness.nextOutgoingPacket();
+      harness.sendResponsePacket(SftpVersionPacket(3));
+      await harness.client.handshake;
+
+      final fileFuture = harness.client.open('/tmp/f');
+      final open = SftpOpenPacket.decode(await harness.nextOutgoingPacket());
+      harness.sendResponsePacket(
+        SftpHandlePacket(open.requestId, Uint8List.fromList([1])),
+      );
+      final file = await fileFuture;
+
+      final writer = file.write(
+        Stream.fromIterable([
+          Uint8List(0),
+          Uint8List.fromList('ABCD'.codeUnits),
+          Uint8List(0),
+        ]),
+      );
+
+      final write = SftpWritePacket.decode(await harness.nextOutgoingPacket());
+      expect(write.offset, 0);
+      expect(write.data, Uint8List.fromList('ABCD'.codeUnits));
+      harness.sendResponsePacket(
+        SftpStatusPacket(
+          requestId: write.requestId,
+          code: SftpStatusCode.ok,
+          message: 'ok',
+        ),
+      );
+
+      await writer.done;
+      expect(writer.progress, 4);
+      harness.dispose();
+    });
+
+    test('out-of-order EOF does not truncate earlier in-flight short read',
+        () async {
+      final harness = _SftpHarness();
+      await harness.nextOutgoingPacket();
+      harness.sendResponsePacket(SftpVersionPacket(3));
+      await harness.client.handshake;
+
+      final fileFuture = harness.client.open('/tmp/f');
+      final open = SftpOpenPacket.decode(await harness.nextOutgoingPacket());
+      harness.sendResponsePacket(
+        SftpHandlePacket(open.requestId, Uint8List.fromList([1])),
+      );
+      final file = await fileFuture;
+
+      // File actually has 7 bytes ("ABCDEFG"), caller asks for 12 bytes.
+      final readFuture = file
+          .read(length: 12, chunkSize: 4, maxPendingRequests: 2)
+          .fold<List<int>>(<int>[], (acc, c) => acc..addAll(c));
+
+      final read0 = SftpReadPacket.decode(await harness.nextOutgoingPacket());
+      expect(read0.offset, 0);
+      harness.sendResponsePacket(
+        SftpDataPacket(read0.requestId, Uint8List.fromList('ABCD'.codeUnits)),
+      );
+
+      final read1 = SftpReadPacket.decode(await harness.nextOutgoingPacket());
+      final read2 = SftpReadPacket.decode(await harness.nextOutgoingPacket());
+      expect(read1.offset, 4);
+      expect(read2.offset, 8);
+
+      // Later offset (8) returns EOF BEFORE offset 4 finishes.
+      harness.sendResponsePacket(
+        SftpStatusPacket(
+          requestId: read2.requestId,
+          code: SftpStatusCode.eof,
+          message: 'eof',
+        ),
+      );
+
+      // Earlier offset (4) returns a short read ("EF"); must still retry [6, 8).
+      harness.sendResponsePacket(
+        SftpDataPacket(read1.requestId, Uint8List.fromList('EF'.codeUnits)),
+      );
+
+      final retry = SftpReadPacket.decode(await harness.nextOutgoingPacket());
+      expect(retry.offset, 6);
+      expect(retry.length, 2);
+      harness.sendResponsePacket(
+        SftpDataPacket(retry.requestId, Uint8List.fromList('G'.codeUnits)),
+      );
+
+      final tail = SftpReadPacket.decode(await harness.nextOutgoingPacket());
+      expect(tail.offset, 7);
+      expect(tail.length, 1);
+      harness.sendResponsePacket(
+        SftpStatusPacket(
+          requestId: tail.requestId,
+          code: SftpStatusCode.eof,
+          message: 'eof',
+        ),
+      );
+
+      final bytes = await readFuture;
+      expect(utf8.decode(bytes), 'ABCDEFG');
+      harness.dispose();
+    });
+
+    test(
+        'caps oversized transfer chunk sizes to stay within 256 KiB SFTP limit',
+        () async {
+      const limit = 256 * 1024;
+      final handle = Uint8List.fromList([1, 2, 3, 4]);
+      final maxRead = limit - 9;
+      final maxWrite = limit - 21 - handle.length;
+
+      final harness = _SftpHarness();
+      await harness.nextOutgoingPacket();
+      harness.sendResponsePacket(SftpVersionPacket(3));
+      await harness.client.handshake;
+
+      final fileFuture = harness.client.open('/tmp/big');
+      final open = SftpOpenPacket.decode(await harness.nextOutgoingPacket());
+      harness.sendResponsePacket(SftpHandlePacket(open.requestId, handle));
+      final file = await fileFuture;
+
+      // Oversized read chunkSize is capped at _kMaxPacketLength - 9.
+      final readLengths = <int>[];
+      final readSub = harness.outgoingPackets.listen((payload) {
+        if (payload[0] != SftpReadPacket.packetType) return;
+        final read = SftpReadPacket.decode(payload);
+        readLengths.add(read.length);
+        harness.sendResponsePacket(
+          SftpDataPacket(read.requestId, Uint8List(read.length)),
+        );
+      });
+      final totalRead = maxRead + 100;
+      final got = await file
+          .read(length: totalRead, chunkSize: 512 * 1024)
+          .fold<int>(0, (acc, c) => acc + c.length);
+      expect(got, totalRead);
+      expect(readLengths, [maxRead, 100]);
+      await readSub.cancel();
+
+      // Oversized writeBytes and SftpFileWriter chunkSize is capped at
+      // _kMaxPacketLength - 21 - handle.length.
+      final writeLengths = <int>[];
+      final writeSub = harness.outgoingPackets.listen((payload) {
+        if (payload[0] != SftpWritePacket.packetType) return;
+        final write = SftpWritePacket.decode(payload);
+        writeLengths.add(write.data.length);
+        harness.sendResponsePacket(
+          SftpStatusPacket(
+            requestId: write.requestId,
+            code: SftpStatusCode.ok,
+            message: 'ok',
+          ),
+        );
+      });
+
+      final bigPayload = Uint8List(maxWrite + 50);
+      await file.writeBytes(bigPayload, chunkSize: 512 * 1024);
+      expect(writeLengths, [maxWrite, 50]);
+
+      writeLengths.clear();
+      final writer = file.write(
+        Stream.value(bigPayload),
+        chunkSize: 512 * 1024,
+      );
+      await writer.done;
+      expect(writeLengths, [maxWrite, 50]);
+      expect(writer.progress, bigPayload.length);
+
+      await writeSub.cancel();
+      harness.dispose();
+    });
   });
 }
 
@@ -1299,11 +1713,20 @@ class _SftpHarness {
   }
 
   void sendResponsePacket(SftpPacket packet) {
-    final payload = packet.encode();
+    sendResponsePayload(packet.encode());
+  }
+
+  void sendResponsePayload(Uint8List payload) {
     final writer = SSHMessageWriter();
     writer.writeUint32(payload.length);
     writer.writeBytes(payload);
 
+    sendRawData(writer.takeBytes());
+  }
+
+  void sendResponseLength(int length) {
+    final writer = SSHMessageWriter();
+    writer.writeUint32(length);
     sendRawData(writer.takeBytes());
   }
 

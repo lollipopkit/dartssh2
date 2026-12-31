@@ -395,4 +395,58 @@ MAA=
 
     expect(signature1.signature, signature2.signature);
   });
+
+  test('OpenSSH toPem uses random checkint across encodings', () {
+    final keypair = SSHKeyPair.fromPem(ed25519Private).single;
+    final pem1 = keypair.toPem();
+    final pem2 = keypair.toPem();
+    // Different random checkints produce different PEM bodies (1 in 2^32 collision).
+    expect(pem1, isNot(equals(pem2)));
+    expect(SSHKeyPair.fromPem(pem1).single, isA<OpenSSHEd25519KeyPair>());
+    expect(SSHKeyPair.fromPem(pem2).single, isA<OpenSSHEd25519KeyPair>());
+  });
+
+  test('malformed PEM and invalid DEK-Info throw SSHKeyDecodeError', () {
+    expect(
+      () => SSHKeyPair.fromPem('not a pem at all'),
+      throwsA(isA<SSHKeyDecodeError>()),
+    );
+    expect(
+      () => SSHKeyPair.isEncryptedPem('not a pem at all'),
+      throwsA(isA<SSHKeyDecodeError>()),
+    );
+
+    const badDekFormat = '''-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: AES-128-CBC-WITHOUT-COMMA
+
+AAAAAAAAAAAAAAAAAAAAAA==
+-----END RSA PRIVATE KEY-----''';
+    expect(
+      () => SSHKeyPair.fromPem(badDekFormat, 'pass'),
+      throwsA(isA<SSHKeyDecodeError>()),
+    );
+
+    const shortIv = '''-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: AES-128-CBC,00112233
+
+AAAAAAAAAAAAAAAAAAAAAA==
+-----END RSA PRIVATE KEY-----''';
+    expect(
+      () => SSHKeyPair.fromPem(shortIv, 'pass'),
+      throwsA(isA<SSHKeyDecodeError>()),
+    );
+
+    const nonBlockAlignedBody = '''-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: AES-128-CBC,00112233445566778899AABBCCDDEEFF
+
+AQID
+-----END RSA PRIVATE KEY-----''';
+    expect(
+      () => SSHKeyPair.fromPem(nonBlockAlignedBody, 'pass'),
+      throwsA(isA<SSHKeyDecodeError>()),
+    );
+  });
 }
