@@ -606,8 +606,9 @@ class SSHTransport {
 
     final nonce = Uint8List.fromList(iv);
     final view = ByteData.sublistView(nonce);
-    final counter = view.getUint64(4);
-    view.setUint64(4, counter + sequence);
+    // Two 32-bit words with carry rather than getUint64/setUint64 so AES-GCM
+    // works on JavaScript runtimes and handles top-bit-set IV counters cleanly.
+    view.addToUint64Split(4, sequence);
     return nonce;
   }
 
@@ -1867,7 +1868,7 @@ class SSHTransport {
     if (cipherName == null || !cipherName.endsWith('-cbc')) return;
 
     // Generate random data
-    final length = 4 + (secureRandom.nextUint8()) % 12;
+    final length = 4 + _paddingRandom.nextInt(12);
     final data = randomBytes(length);
 
     final message = SSH_Message_Ignore(data);
@@ -2461,6 +2462,12 @@ class SSHTransport {
       }
     }
 
+    // Yield one microtask so an EOF queued behind KEX_REPLY on the socket
+    // stream (e.g. a server sending KEX_REPLY + DISCONNECT + FIN) sets
+    // `_socketDone` before we prompt for host key verification or send NEWKEYS.
+    await Future<void>.microtask(() {});
+    if (isClosed) return;
+
     if (_socketDone) {
       // Peer already closed while computing KEX; do not complete readiness,
       // send NEWKEYS, or prompt for host key verification. Drain any
@@ -2508,6 +2515,7 @@ class SSHTransport {
     final fingerprint = _hostkeyFingerprint(hostPublicKey);
 
     final keyType = hostkeyType.keyType;
+    printDebug?.call('SSHTransport: verifying host key (${keyType.name})');
     _awaitingHostKeyCheck = true;
     final SSHHostkeyVerdict verdict;
     try {
@@ -2515,6 +2523,7 @@ class SSHTransport {
     } finally {
       _awaitingHostKeyCheck = false;
     }
+    printDebug?.call('SSHTransport: host key verdict = $verdict');
     if (isClosed) return;
     switch (verdict) {
       case SSHHostkeyVerdict.accept:

@@ -17,16 +17,22 @@ import 'package:dartssh2/src/sftp/sftp_stream_io.dart';
 import 'package:dartssh2/src/ssh_channel.dart';
 import 'package:dartssh2/src/ssh_transport.dart';
 import 'package:dartssh2/src/utils/chunk_buffer.dart';
+import 'package:dartssh2/src/utils/pending_requests.dart';
+import 'package:dartssh2/src/utils/terminal_state.dart';
 import 'package:dartssh2/src/message/base.dart';
 
 const _kVersion = 3;
 const _kReadChunkSize = 32 * 1024;
 const _kReadMaxPendingRequests = 64;
+// Short replies below this size are treated as a hiccup rather than as the
+// server's real read capacity, so they do not shrink later requests.
+// Mirrors `MIN_READ_SIZE` in OpenSSH's `sftp-client.c`.
+const _kMinReadSize = 512;
 const _kDownloadChunkSize = 32 * 1024;
 const _kDownloadMaxPendingRequests = 64;
-// 16MB SFTP packet size limit (implementation DoS/safety limit, not protocol
-// requirement; RFC 4253 / SFTP has no fixed maximum but 16MB is reasonable).
-const _kMaxPacketSize = 16 * 1024 * 1024;
+// Matches SFTP_MAX_MSG_LENGTH in OpenSSH. The four-byte length prefix is not
+// included in this limit.
+const _kMaxPacketLength = 256 * 1024;
 
 class SftpClient {
   final SSHChannel _channel;
@@ -36,65 +42,36 @@ class SftpClient {
   final SSHPrintHandler? printTrace;
 
   SftpClient(this._channel, {this.printDebug, this.printTrace}) {
-    // Nothing can await `_done`: it is private and has no accessor, so an
-    // error completed onto it is unhandled by construction and goes to the
-    // zone. That is how a server answering the sftp subsystem with plain text
-    // became an uncaught error in the host application rather than a failed
-    // listing — the failure is delivered to the handshake and to every pending
-    // request as well, which is where somebody is actually waiting.
-    //
-    // Marks it handled without hiding it: a later listener still receives the
-    // error, so adding a public `done` would work.
-    _done.future.ignore();
     _handshake.future.ignore();
-    _startHandshake();
     _channel.stream.listen(
       _handleData,
-      onError: (Object e, _) {
+      onError: (Object error, StackTrace stackTrace) {
         assert(() {
-          print('[SFTP] stream onError: $e');
+          print('[SFTP] stream onError: $error');
           return true;
         }());
-        for (var waiter in _replyWaiters.values) {
-          waiter.completeError(e);
-        }
-        _replyWaiters.clear();
-        if (!_handshake.isCompleted) {
-          _handshake.completeError(e);
-        }
-        try {
-          _done.completeError(e);
-        } on StateError {
-          // Ignore duplicate completion.
-        }
+        _closeError(error, stackTrace);
       },
       onDone: () {
-        final error = SftpError('Stream closed');
-        for (var waiter in _replyWaiters.values) {
-          waiter.completeError(error);
-        }
-        _replyWaiters.clear();
-        if (!_handshake.isCompleted) {
-          _handshake.completeError(error, StackTrace.current);
-        }
-        try {
-          _done.complete();
-        } on StateError {
-          // Ignore duplicate completion.
-        }
+        _closeError(SftpError('Stream closed'));
       },
     );
+    _startHandshake();
   }
 
   final _buffer = ChunkBuffer();
 
   final _handshake = Completer<SftpHandsake>();
 
-  final _done = Completer<void>();
+  final _terminalState = TerminalState();
 
   final _requestId = SftpRequestId();
 
-  final _replyWaiters = <int, Completer<SftpResponsePacket>>{};
+  late final _replyWaiters = PendingRequests<int, SftpResponsePacket>(
+    terminalState: _terminalState,
+  );
+
+  Future<void>? _closeFuture;
 
   /// The handshake information received from the server.
   Future<SftpHandsake> get handshake => _handshake.future;
@@ -292,42 +269,34 @@ class SftpClient {
   /// a fresh session channel, so an application that opens an sftp session per
   /// operation would accumulate open channels on the connection until the
   /// server refuses further `CHANNEL_OPEN`s.
-  Future<void> close() async {
-    if (_done.isCompleted) return;
-    final error = SftpAbortError("Connection closed");
-    for (var waiter in _replyWaiters.values) {
-      waiter.completeError(error);
-    }
-    _replyWaiters.clear();
-    if (!_handshake.isCompleted) {
-      _handshake.completeError(error, StackTrace.current);
-    }
-    _done.complete();
+  Future<void> close() => _closeFuture ??= _closeClient();
+
+  Future<void> _closeClient() async {
+    _closeError(SftpAbortError('Connection closed'), null, false);
     await _channel.close();
   }
 
-  void _closeError(Object error, [StackTrace? stackTrace]) {
+  void _closeError(
+    Object error, [
+    StackTrace? stackTrace,
+    bool closeChannel = true,
+  ]) {
     stackTrace ??= StackTrace.current;
-    for (var waiter in _replyWaiters.values) {
-      waiter.completeError(error, stackTrace);
-    }
-    _replyWaiters.clear();
+    final didTerminate = _replyWaiters.closeWithError(error, stackTrace);
+    if (!didTerminate) return;
+
     _buffer.clear();
     if (!_handshake.isCompleted) {
-      _handshake.completeError(error, stackTrace);
+      _handshake.completeError(
+        _terminalState.error,
+        _terminalState.stackTrace,
+      );
     }
-    if (!_done.isCompleted) {
-      _done.completeError(error, stackTrace);
+    if (closeChannel) {
+      // Tear down the underlying SSH channel so a fatal protocol error does
+      // not leak an sftp-server session for the lifetime of the connection.
+      unawaited(_channel.close());
     }
-    // The channel goes with it. It is useless after a fatal protocol error,
-    // and `close()` returns early once `_done` is completed — so without this
-    // nothing ever closes it, not even the owner disposing this client. What
-    // is left running on the far side is an `sftp-server`, or whatever
-    // answered in its place, for the life of the SSH connection.
-    //
-    // Idempotent on the channel's side, which is what makes it safe here:
-    // `_closeError` can be reached twice for one failure.
-    unawaited(_channel.close());
   }
 
   void _startHandshake() {
@@ -359,8 +328,18 @@ class SftpClient {
   }
 
   void _sendPacket(SftpPacket packet) {
-    printTrace?.call('-> $_channel: $packet');
+    _terminalState.throwIfTerminated();
     final data = packet.encode();
+    if (data.length > _kMaxPacketLength) {
+      final error = SftpError(
+        'Outgoing SFTP packet is too large: ${data.length} bytes '
+        '(maximum $_kMaxPacketLength bytes)',
+      );
+      _closeError(error, StackTrace.current, false);
+      _channel.destroy();
+      throw error;
+    }
+    printTrace?.call('-> $_channel: $packet');
     final writer = SSHMessageWriter();
     writer.writeUint32(data.length);
     writer.writeBytes(data);
@@ -369,10 +348,15 @@ class SftpClient {
 
   Future<SftpResponsePacket> _sendRequest(SftpRequestPacket request) async {
     await handshake;
-    // Nothing answers any more, and nothing would end the wait for it.
-    if (_done.isCompleted) throw SftpError('Stream closed');
     final reply = _waitReply(request.requestId);
-    _sendPacket(request);
+    try {
+      _sendPacket(request);
+    } catch (error, stackTrace) {
+      reply.ignore();
+      _replyWaiters.fail(request.requestId, error, stackTrace);
+      _closeError(error, stackTrace);
+      rethrow;
+    }
     return await reply;
   }
 
@@ -509,14 +493,11 @@ class SftpClient {
   }
 
   void _dispatchReply(SftpResponsePacket packet) {
-    final completer = _replyWaiters.remove(packet.requestId);
-    completer?.complete(packet);
+    _replyWaiters.complete(packet.requestId, packet);
   }
 
   Future<SftpResponsePacket> _waitReply(int requestId) {
-    final completer = Completer<SftpResponsePacket>();
-    _replyWaiters[requestId] = completer;
-    return completer.future;
+    return _replyWaiters.wait(requestId);
   }
 
   Future<void> _checkExtension(String name, String version) async {
@@ -531,11 +512,12 @@ class SftpClient {
   }
 
   void _handleData(SSHChannelData data) {
+    if (_terminalState.isTerminated) return;
     try {
       _buffer.add(data.bytes);
       _handlePackets();
-    } catch (e) {
-      _closeError(e);
+    } catch (error, stackTrace) {
+      _closeError(error, stackTrace);
     }
   }
 
@@ -544,33 +526,40 @@ class SftpClient {
     while (_buffer.length >= lengthHeader) {
       try {
         final length = _buffer.byteData.getUint32(0);
-        if (length > _kMaxPacketSize) {
-          // Before the handshake this is not a large packet, it is not SFTP at
-          // all. Text read as a length is always enormous — the first byte of
-          // anything printable is at least 0x20, so the smallest such "length"
-          // is 512 MiB — and the number it prints says nothing to anybody.
-          //
-          // It happens when the channel opens but something on the far side
-          // writes to it: a login script printing to stdout, or a `Subsystem
-          // sftp` that goes through a shell.
+        if (length == 0) {
+          _closeError(
+            SftpError('Empty SFTP packet'),
+            StackTrace.current,
+            false,
+          );
+          _channel.destroy();
+          return;
+        }
+        if (length > _kMaxPacketLength) {
+          // Before the handshake a huge length almost always means non-SFTP
+          // text written by a remote shell/login script rather than an SFTP
+          // packet.
           _closeError(
             SftpError(
               _handshake.isCompleted
-                  ? 'Packet too large: length=$length '
-                      'bufferLen=${_buffer.length}'
+                  ? 'Incoming SFTP packet is too large: $length bytes '
+                      '(maximum $_kMaxPacketLength bytes)'
                   : 'Not an SFTP stream: the channel opened but the first '
                       'bytes on it are not an SFTP packet. Something on the '
                       'remote side is writing to it.',
             ),
+            StackTrace.current,
+            false,
           );
+          _channel.destroy();
           return;
         }
         if (_buffer.length < lengthHeader + length) break;
         final packet = _buffer.consume(lengthHeader + length);
         final payload = Uint8List.sublistView(packet, lengthHeader);
         _handlePacket(payload);
-      } catch (e) {
-        _closeError(e);
+      } catch (error, stackTrace) {
+        _closeError(error, stackTrace);
         return;
       }
     }
@@ -599,6 +588,11 @@ class SftpClient {
   }
 
   void _handleVersionPacket(Uint8List payload) {
+    if (_handshake.isCompleted) {
+      _closeError(SftpError('Unexpected version packet'));
+      return;
+    }
+
     final packet = SftpVersionPacket.decode(payload);
     printTrace?.call('<- $_channel: $packet');
 
@@ -607,9 +601,7 @@ class SftpClient {
       return _handshake.complete(handshake);
     }
 
-    final error = SftpError('Version mismatch: ${packet.version}');
-    _handshake.completeError(error, StackTrace.current);
-    _closeError(error);
+    _closeError(SftpError('Version mismatch: ${packet.version}'));
   }
 
   void _handleStatusPacket(Uint8List payload) {
@@ -729,16 +721,17 @@ class SftpFile {
 
     final endOffset = offset + length;
     final completedReads = <int, Uint8List?>{};
-    final completionQueue = Queue<(int startOffset, Uint8List? chunk)>();
     var reservedOffset = offset;
     var bytesRead = 0;
     var nextOutputOffset = offset;
     var pendingReadCount = 0;
+    var activeReadLimit = 1;
+    var effectiveChunkSize = chunkSize;
+    var stopScheduling = false;
+    var outputEnded = false;
     Object? pendingError;
     StackTrace? pendingStackTrace;
     Completer<void>? completionSignal;
-    var effectiveChunkSize = chunkSize;
-    var activeReadLimit = 1;
 
     void notifyReadComplete() {
       final signal = completionSignal;
@@ -748,9 +741,6 @@ class SftpFile {
     }
 
     Future<void> waitForReadComplete() {
-      if (completionQueue.isNotEmpty || pendingError != null) {
-        return Future.value();
-      }
       final signal = completionSignal = Completer<void>();
       return signal.future.whenComplete(() {
         if (identical(completionSignal, signal)) {
@@ -759,41 +749,84 @@ class SftpFile {
       });
     }
 
+    void recordError(Object error, StackTrace stackTrace) {
+      if (pendingError != null) return;
+      pendingError = error;
+      pendingStackTrace = stackTrace;
+      stopScheduling = true;
+    }
+
     void issueRead(int startOffset, int requestLength) {
       pendingReadCount++;
       _readChunk(requestLength, startOffset).then(
         (chunk) {
           pendingReadCount--;
-          if (chunk != null && chunk.isNotEmpty) {
-            activeReadLimit = min(maxPendingRequests, activeReadLimit + 1);
+
+          if (pendingError != null) {
+            notifyReadComplete();
+            return;
           }
-          completionQueue.add((startOffset, chunk));
-          if (chunk != null &&
-              chunk.isNotEmpty &&
-              chunk.length < requestLength &&
-              startOffset + chunk.length < endOffset) {
-            effectiveChunkSize = max(1, min(effectiveChunkSize, chunk.length));
-            issueRead(
-              startOffset + chunk.length,
-              min(
-                requestLength - chunk.length,
-                endOffset - startOffset - chunk.length,
+
+          if (chunk == null) {
+            stopScheduling = true;
+            completedReads[startOffset] = null;
+            notifyReadComplete();
+            return;
+          }
+
+          if (chunk.length > requestLength) {
+            recordError(
+              SftpError(
+                'Received ${chunk.length} bytes for a $requestLength-byte read',
               ),
+              StackTrace.current,
             );
+            notifyReadComplete();
+            return;
+          }
+
+          if (chunk.isEmpty) {
+            recordError(
+              SftpError('Unexpected empty data chunk before EOF'),
+              StackTrace.current,
+            );
+            notifyReadComplete();
+            return;
+          }
+
+          activeReadLimit = min(maxPendingRequests, activeReadLimit + 1);
+          completedReads[startOffset] = chunk;
+
+          if (chunk.length < requestLength &&
+              startOffset + chunk.length < endOffset) {
+            // Only treat a short reply >= _kMinReadSize as the server's real
+            // read capacity so a tiny hiccup does not shrink later requests.
+            if (chunk.length >= _kMinReadSize) {
+              effectiveChunkSize = min(effectiveChunkSize, chunk.length);
+            }
+            if (!stopScheduling) {
+              issueRead(
+                startOffset + chunk.length,
+                min(
+                  requestLength - chunk.length,
+                  endOffset - startOffset - chunk.length,
+                ),
+              );
+            }
           }
           notifyReadComplete();
         },
         onError: (Object error, StackTrace stackTrace) {
           pendingReadCount--;
-          pendingError = error;
-          pendingStackTrace = stackTrace;
+          recordError(error, stackTrace);
           notifyReadComplete();
         },
       );
     }
 
     void scheduleReads() {
-      while (reservedOffset < endOffset &&
+      while (!stopScheduling &&
+          reservedOffset < endOffset &&
           pendingReadCount < activeReadLimit &&
           completedReads.length < maxPendingRequests) {
         final startOffset = reservedOffset;
@@ -807,45 +840,40 @@ class SftpFile {
     scheduleReads();
 
     while (bytesRead < length) {
-      while (completionQueue.isNotEmpty) {
-        final (startOffset, chunk) = completionQueue.removeFirst();
-        completedReads[startOffset] = chunk;
-      }
-
       if (pendingError != null) {
         Error.throwWithStackTrace(pendingError!, pendingStackTrace!);
       }
 
-      if (!completedReads.containsKey(nextOutputOffset)) {
-        if (pendingReadCount == 0) break;
-        await waitForReadComplete();
-        scheduleReads();
-        continue;
+      if (!outputEnded && completedReads.containsKey(nextOutputOffset)) {
+        final chunk = completedReads.remove(nextOutputOffset);
+        if (chunk == null) {
+          outputEnded = true;
+        } else {
+          final remaining = length - bytesRead;
+          final outputChunk = chunk.length <= remaining
+              ? chunk
+              : Uint8List.sublistView(chunk, 0, remaining);
+
+          nextOutputOffset += outputChunk.length;
+          bytesRead += outputChunk.length;
+          scheduleReads();
+
+          yield outputChunk;
+          onProgress?.call(bytesRead);
+          continue;
+        }
       }
 
-      final chunk = completedReads.remove(nextOutputOffset);
-      if (chunk == null) break;
-      if (chunk.isEmpty) {
-        throw SftpError('Unexpected empty data chunk before EOF');
-      }
-
-      final remaining = length - bytesRead;
-      final outputChunk = chunk.length <= remaining
-          ? chunk
-          : Uint8List.sublistView(chunk, 0, remaining);
-
-      yield outputChunk;
-
-      bytesRead += outputChunk.length;
-      nextOutputOffset += outputChunk.length;
-      onProgress?.call(bytesRead);
       scheduleReads();
+      if (pendingReadCount == 0) break;
+      await waitForReadComplete();
     }
   }
 
   /// Whether [attrs] give no size of a file that may have content: those the
   /// kernel makes as they are read (`/proc`) say 0.
-  static bool _isUnsized(SftpFileAttrs attrs) => attrs.size == 0 && attrs.isFile;
+  static bool _isUnsized(SftpFileAttrs attrs) =>
+      attrs.size == 0 && attrs.isFile;
 
   /// Reads from [offset] on until the server says that the file ends.
   Stream<Uint8List> _readToEnd(
@@ -967,6 +995,7 @@ class SftpFile {
     var pendingReadCount = 0;
     var activeReadLimit = 1;
     var effectiveChunkSize = chunkSize;
+    var stopScheduling = false;
     Object? pendingError;
     StackTrace? pendingStackTrace;
     Completer<void>? completionSignal;
@@ -990,41 +1019,79 @@ class SftpFile {
       });
     }
 
+    void recordError(Object error, StackTrace stackTrace) {
+      if (pendingError != null) return;
+      pendingError = error;
+      pendingStackTrace = stackTrace;
+      stopScheduling = true;
+    }
+
     void issueRead(int startOffset, int requestLength) {
       pendingReadCount++;
       _readChunk(requestLength, startOffset).then(
         (chunk) {
           pendingReadCount--;
-          if (chunk != null && chunk.isNotEmpty) {
-            activeReadLimit = min(maxPendingRequests, activeReadLimit + 1);
+          if (pendingError != null) {
+            notifyReadComplete();
+            return;
           }
-          completionQueue.add((startOffset, chunk));
-          if (chunk != null &&
-              chunk.isNotEmpty &&
-              chunk.length < requestLength &&
-              startOffset + chunk.length < endOffset) {
-            effectiveChunkSize = max(1, min(effectiveChunkSize, chunk.length));
-            issueRead(
-              startOffset + chunk.length,
-              min(
-                requestLength - chunk.length,
-                endOffset - startOffset - chunk.length,
+          if (chunk == null) {
+            if (exact) {
+              stopScheduling = true;
+            }
+            completionQueue.add((startOffset, null));
+            notifyReadComplete();
+            return;
+          }
+          if (chunk.length > requestLength) {
+            recordError(
+              SftpError(
+                'Received ${chunk.length} bytes for a $requestLength-byte read',
               ),
+              StackTrace.current,
             );
+            notifyReadComplete();
+            return;
+          }
+          if (chunk.isEmpty) {
+            recordError(
+              SftpError('Unexpected empty data chunk before EOF'),
+              StackTrace.current,
+            );
+            notifyReadComplete();
+            return;
+          }
+          activeReadLimit = min(maxPendingRequests, activeReadLimit + 1);
+          completionQueue.add((startOffset, chunk));
+          if (chunk.length < requestLength &&
+              startOffset + chunk.length < endOffset) {
+            if (chunk.length >= _kMinReadSize) {
+              effectiveChunkSize = min(effectiveChunkSize, chunk.length);
+            }
+            if (!stopScheduling) {
+              issueRead(
+                startOffset + chunk.length,
+                min(
+                  requestLength - chunk.length,
+                  endOffset - startOffset - chunk.length,
+                ),
+              );
+            }
           }
           notifyReadComplete();
         },
         onError: (Object error, StackTrace stackTrace) {
           pendingReadCount--;
-          pendingError = error;
-          pendingStackTrace = stackTrace;
+          recordError(error, stackTrace);
           notifyReadComplete();
         },
       );
     }
 
     void scheduleReads() {
-      while (reservedOffset < endOffset && pendingReadCount < activeReadLimit) {
+      while (!stopScheduling &&
+          reservedOffset < endOffset &&
+          pendingReadCount < activeReadLimit) {
         final startOffset = reservedOffset;
         final requestLength =
             min(effectiveChunkSize, endOffset - reservedOffset);
@@ -1096,13 +1163,16 @@ class SftpFile {
   /// Writes [stream] to the file starting at [offset].
   ///
   /// Returns a [SftpFileWriter] that can be used to control the write
-  /// operation or wait for it to complete.
+  /// operation or wait for it to complete. [chunkSize] controls individual
+  /// WRITE packet sizes and [maxPendingRequests] bounds the number waiting for
+  /// acknowledgement.
   SftpFileWriter write(
     Stream<Uint8List> stream, {
     int offset = 0,
     void Function(int total)? onProgress,
     int chunkSize = defaultChunkSize,
-    int maxBytesOnTheWire = defaultMaxBytesOnTheWire,
+    int? maxPendingRequests,
+    @Deprecated('Use maxPendingRequests instead') int? maxBytesOnTheWire,
   }) {
     return SftpFileWriter(
       this,
@@ -1110,35 +1180,90 @@ class SftpFile {
       offset,
       onProgress,
       chunkSize: chunkSize,
+      maxPendingRequests: maxPendingRequests,
       maxBytesOnTheWire: maxBytesOnTheWire,
     );
   }
 
   /// Writes [data] to the file starting at [offset].
+  ///
+  /// At most [maxPendingRequests] writes are sent without an acknowledgement.
+  /// If a write fails, no new requests are sent and all requests already in
+  /// flight are drained before the first error is reported.
   Future<void> writeBytes(
     Uint8List data, {
     int offset = 0,
     int? chunkSize,
-    int? maxPendingWrites,
+    int? maxPendingRequests,
+    @Deprecated('Use maxPendingRequests instead') int? maxPendingWrites,
   }) async {
-    final int maxChunkSize = chunkSize ?? 16 * 1024;
-    final int? concurrency = maxPendingWrites;
-    var bytesSent = 0;
-    final futures = <Future<void>>[];
-    while (bytesSent < data.length) {
-      final chunkSize = min(data.length - bytesSent, maxChunkSize);
-      final chunkBegin = bytesSent;
-      final chunkEnd = chunkBegin + chunkSize;
-      final chunk = Uint8List.sublistView(data, chunkBegin, chunkEnd);
-      futures.add(_writeChunk(chunk, offset: offset + bytesSent));
-      if (concurrency != null && futures.length >= concurrency) {
-        // Wait for one pending write to complete to cap concurrency.
-        await futures.first;
-        futures.removeAt(0);
-      }
-      bytesSent += chunkSize;
+    _mustNotBeClosed();
+    final effectiveChunkSize = chunkSize ?? defaultChunkSize;
+    final effectiveMaxPending =
+        maxPendingRequests ?? maxPendingWrites ?? defaultMaxPendingRequests;
+    if (offset < 0) {
+      throw ArgumentError.value(offset, 'offset', 'must not be negative');
     }
-    await Future.wait(futures);
+    if (effectiveChunkSize <= 0) {
+      throw ArgumentError.value(
+        effectiveChunkSize,
+        'chunkSize',
+        'must be positive',
+      );
+    }
+    if (effectiveMaxPending <= 0) {
+      throw ArgumentError.value(
+        effectiveMaxPending,
+        'maxPendingRequests',
+        'must be positive',
+      );
+    }
+
+    var bytesScheduled = 0;
+    var nextWriteId = 0;
+    final pending = <int, Future<int>>{};
+    Object? firstError;
+    StackTrace? firstErrorStackTrace;
+
+    void scheduleWrite() {
+      final writeId = nextWriteId++;
+      final length = min(effectiveChunkSize, data.length - bytesScheduled);
+      final chunk = Uint8List.sublistView(
+        data,
+        bytesScheduled,
+        bytesScheduled + length,
+      );
+      final writeOffset = offset + bytesScheduled;
+      bytesScheduled += length;
+
+      pending[writeId] = _writeChunk(chunk, offset: writeOffset).then(
+        (_) => writeId,
+        onError: (Object error, StackTrace stackTrace) {
+          firstError ??= error;
+          firstErrorStackTrace ??= stackTrace;
+          return writeId;
+        },
+      );
+    }
+
+    while (bytesScheduled < data.length && firstError == null) {
+      while (bytesScheduled < data.length &&
+          pending.length < effectiveMaxPending) {
+        scheduleWrite();
+      }
+
+      final completedId = await Future.any(pending.values);
+      pending.remove(completedId);
+    }
+
+    while (pending.isNotEmpty) {
+      final completedId = await Future.any(pending.values);
+      pending.remove(completedId);
+    }
+
+    if (firstError != null) {
+      Error.throwWithStackTrace(firstError!, firstErrorStackTrace!);
+    }
   }
 
   /// Gets filesystem statistics that this file is on.

@@ -432,6 +432,97 @@ void main() {
       addTearDown(() => client2.close());
       await _sendGreeting(client2, client2.asBroadcastStream());
     });
+
+    test('destroys a late-resolving channel after connectTimeout (#285)',
+        () async {
+      final lateDial = Completer<SSHForwardChannel>();
+      final lateTunnel = _DialedTunnel.create();
+
+      final forward = await startDynamicForward(
+        bindHost: '127.0.0.1',
+        bindPort: 0,
+        options: const SSHDynamicForwardOptions(
+          connectTimeout: Duration(milliseconds: 30),
+        ),
+        dial: (_, __) => lateDial.future,
+      );
+      addTearDown(() async {
+        await forward.close();
+        lateTunnel.dispose();
+      });
+
+      final client = await Socket.connect(forward.host, forward.port);
+      final incoming = client.asBroadcastStream();
+      addTearDown(() => client.close());
+
+      await _sendGreeting(client, incoming);
+      final reply = await _sendConnectDomain(client, incoming, 'slow.test', 80);
+      expect(reply[1], 0x04); // host unreachable
+
+      // Now dial finally completes after timeout — channel must be destroyed.
+      lateDial.complete(lateTunnel.channel);
+      await expectLater(
+        lateTunnel.channel.done.timeout(const Duration(seconds: 1)),
+        completes,
+      );
+    });
+
+    test(
+        'preserves half-close when remote closes before client finishes (#282)',
+        () async {
+      late _DialedTunnel dialed;
+
+      final forward = await startDynamicForward(
+        bindHost: '127.0.0.1',
+        bindPort: 0,
+        options: const SSHDynamicForwardOptions(),
+        dial: (_, __) async {
+          dialed = _DialedTunnel.create();
+          return dialed.channel;
+        },
+      );
+
+      final client = await Socket.connect(forward.host, forward.port);
+      final incoming = client.asBroadcastStream();
+      addTearDown(() async {
+        await client.close();
+        await forward.close();
+        dialed.dispose();
+      });
+
+      await _sendGreeting(client, incoming);
+      final reply =
+          await _sendConnectDomain(client, incoming, 'halfclose.test', 80);
+      expect(reply[1], 0x00);
+
+      // Remote sends a reply and EOF while client still sends data afterwards.
+      dialed.pushFromRemote(utf8.encode('banner'));
+      dialed.pushRemoteEof();
+
+      final fromRemote = await _readAtLeast(incoming, 6);
+      expect(utf8.decode(fromRemote), 'banner');
+
+      client.add(utf8.encode('after-remote-eof'));
+      await client.close();
+      await dialed.remoteEof.timeout(const Duration(seconds: 1));
+      expect(utf8.decode(dialed.sentToRemote), 'after-remote-eof');
+    });
+
+    test('host and port remain readable after forward.close() (#283)',
+        () async {
+      final forward = await startDynamicForward(
+        bindHost: '127.0.0.1',
+        bindPort: 0,
+        options: const SSHDynamicForwardOptions(),
+        dial: (_, __) async => _DialedTunnel.create().channel,
+      );
+      final host = forward.host;
+      final port = forward.port;
+      await forward.close();
+      expect(forward.isClosed, isTrue);
+      expect(forward.host, host);
+      expect(forward.port, port);
+    });
   });
 }
 
@@ -546,6 +637,12 @@ class _DialedTunnel {
         recipientChannel: _controller.localId,
         data: Uint8List.fromList(data),
       ),
+    );
+  }
+
+  void pushRemoteEof() {
+    _controller.handleMessage(
+      SSH_Message_Channel_EOF(recipientChannel: _controller.localId),
     );
   }
 

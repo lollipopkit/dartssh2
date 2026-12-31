@@ -243,23 +243,35 @@ class SftpFileAttrs {
   /// Shortcut for [mode]?.type
   SftpFileType? get type => mode?.type;
 
+  /// Writes this [SftpFileAttrs] to [writer].
+  ///
+  /// Per SFTP v3 (`draft-ietf-secsh-filexfer-02`), `SSH_FILEXFER_ATTR_UIDGID`
+  /// encodes both [userID] and [groupID], and `SSH_FILEXFER_ATTR_ACMODTIME`
+  /// encodes both [accessTime] and [modifyTime]. If only one member of a pair
+  /// is set, that flag is omitted and neither field is written so we neither
+  /// corrupt the packet nor fabricate a zero sibling value.
   void writeTo(SSHMessageWriter writer) {
+    final hasUidGid = userID != null && groupID != null;
+    final hasAcModTime = accessTime != null && modifyTime != null;
+
     var flags = 0;
     if (size != null) flags |= _Flags.size;
-    if (userID != null) flags |= _Flags.uidgid;
-    if (groupID != null) flags |= _Flags.uidgid;
+    if (hasUidGid) flags |= _Flags.uidgid;
     if (mode != null) flags |= _Flags.permissions;
-    if (accessTime != null) flags |= _Flags.acmodtime;
-    if (modifyTime != null) flags |= _Flags.acmodtime;
+    if (hasAcModTime) flags |= _Flags.acmodtime;
     if (extended != null) flags |= _Flags.extended;
 
     writer.writeUint32(flags);
     if (size != null) writer.writeUint64(size!);
-    if (userID != null) writer.writeUint32(userID!);
-    if (groupID != null) writer.writeUint32(groupID!);
+    if (hasUidGid) {
+      writer.writeUint32(userID!);
+      writer.writeUint32(groupID!);
+    }
     if (mode != null) writer.writeUint32(mode!.value);
-    if (accessTime != null) writer.writeUint32(accessTime!);
-    if (modifyTime != null) writer.writeUint32(modifyTime!);
+    if (hasAcModTime) {
+      writer.writeUint32(accessTime!);
+      writer.writeUint32(modifyTime!);
+    }
 
     if (extended != null) {
       writer.writeUint32(extended!.length);

@@ -46,6 +46,7 @@ class SSHSession {
 
     _channelDataSubscription = _channel.stream.listen(
       _handleChannelData,
+      onError: _handleChannelDataError,
       onDone: _handleChannelDataDone,
     );
 
@@ -175,6 +176,23 @@ class SSHSession {
         return _stdoutController.add(data.bytes);
       case SSHChannelExtendedDataType.stderr:
         return _stderrController.add(data.bytes);
+    }
+  }
+
+  void _handleChannelDataError(Object error, StackTrace stackTrace) {
+    final stdoutHasListener = _stdoutController.hasListener;
+    final stderrHasListener = _stderrController.hasListener;
+    if (!stdoutHasListener && stderrHasListener) {
+      if (!_stderrController.isClosed) {
+        _stderrController.addError(error, stackTrace);
+      }
+      return;
+    }
+    if (!_stdoutController.isClosed) {
+      _stdoutController.addError(error, stackTrace);
+    }
+    if (stderrHasListener && !_stderrController.isClosed) {
+      _stderrController.addError(error, stackTrace);
     }
   }
 

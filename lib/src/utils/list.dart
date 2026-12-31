@@ -1,27 +1,12 @@
 import 'dart:math';
-
 import 'dart:typed_data';
 
-import 'package:pointycastle/api.dart' show KeyParameter;
-import 'package:pointycastle/random/fortuna_random.dart';
-
-final secureRandom = _createSecureRandom();
-
-FortunaRandom _createSecureRandom() {
-  final secureRandom = FortunaRandom();
-  final seedSource = Random.secure();
-  final seeds = Uint8List(32);
-  for (var i = 0; i < 32; i++) {
-    seeds[i] = seedSource.nextInt(256);
-  }
-  secureRandom.seed(KeyParameter(seeds));
-  return secureRandom;
-}
+final _secureRandom = Random.secure();
 
 Uint8List randomBytes(int length) {
   final bytes = Uint8List(length);
   for (var i = 0; i < length; i++) {
-    bytes[i] = secureRandom.nextUint8();
+    bytes[i] = _secureRandom.nextInt(256);
   }
   return bytes;
 }

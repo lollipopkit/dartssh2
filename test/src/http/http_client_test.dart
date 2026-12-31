@@ -64,6 +64,82 @@ void main() {
         SSHHttpClientResponse.from(socket),
         throwsA(isA<UnsupportedError>()),
       );
+      expect(socket.closed, isTrue);
+    });
+
+    test('reads EOF-delimited body when Content-Length is absent', () async {
+      final socket = _FakeSocket([
+        'HTTP/1.1 200 OK\r\n',
+        'content-type: text/plain\r\n',
+        '\r\n',
+        'hello ',
+        'world',
+      ]);
+
+      final response = await SSHHttpClientResponse.from(socket);
+
+      expect(response.statusCode, 200);
+      expect(response.body, 'hello world');
+      expect(response.headers.contentLength, -1);
+      expect(socket.closed, isTrue);
+    });
+
+    test('stops immediately on bodyless responses (HEAD, 204, 304, 100)',
+        () async {
+      for (final (statusLine, method) in [
+        ('HTTP/1.1 200 OK\r\ncontent-length: 999\r\n', 'HEAD'),
+        ('HTTP/1.1 204 No Content\r\n', 'GET'),
+        ('HTTP/1.1 304 Not Modified\r\n', 'GET'),
+        ('HTTP/1.1 100 Continue\r\n', 'GET'),
+      ]) {
+        final controller = StreamController<Uint8List>();
+        final socket = _StreamSocket(controller.stream);
+        controller.add(Uint8List.fromList('$statusLine\r\n'.codeUnits));
+
+        final response = await SSHHttpClientResponse.from(
+          socket,
+          method: method,
+        ).timeout(const Duration(seconds: 1));
+        expect(response.body, isEmpty);
+        expect(socket.closed, isTrue);
+        await controller.close();
+      }
+    });
+
+    test('idleTimeout throws TimeoutException and closes socket', () async {
+      final controller = StreamController<Uint8List>();
+      final socket = _StreamSocket(controller.stream);
+      controller
+          .add(Uint8List.fromList('HTTP/1.1 200 OK\r\n\r\npart'.codeUnits));
+
+      await expectLater(
+        SSHHttpClientResponse.from(
+          socket,
+          idleTimeout: const Duration(milliseconds: 30),
+        ),
+        throwsA(isA<TimeoutException>()),
+      );
+      expect(socket.closed, isTrue);
+      await controller.close();
+    });
+
+    test('parses Host header host and port accurately', () async {
+      for (final (raw, expectedHost, expectedPort) in [
+        ('example.com:8080', 'example.com', 8080),
+        ('example.com', 'example.com', null),
+        ('[::1]:2222', '::1', 2222),
+        ('http://example.com:9090', 'example.com', 9090),
+      ]) {
+        final socket = _FakeSocket([
+          'HTTP/1.1 200 OK\r\n',
+          'host: $raw\r\n',
+          'content-length: 0\r\n',
+          '\r\n',
+        ]);
+        final response = await SSHHttpClientResponse.from(socket);
+        expect(response.headers.host, expectedHost);
+        expect(response.headers.port, expectedPort);
+      }
     });
   });
 
@@ -307,6 +383,44 @@ class _FakeSocket implements SSHSocket {
 
   @override
   Stream<Uint8List> get stream => Stream<Uint8List>.fromIterable(_chunks);
+
+  @override
+  StreamSink<List<int>> get sink => _sinkController.sink;
+
+  @override
+  Future<void> get done => _doneCompleter.future;
+
+  @override
+  Future<void> close() async {
+    closed = true;
+    if (!_doneCompleter.isCompleted) {
+      _doneCompleter.complete();
+    }
+    await _sinkController.close();
+  }
+
+  @override
+  void destroy() {
+    closed = true;
+    if (!_doneCompleter.isCompleted) {
+      _doneCompleter.complete();
+    }
+    unawaited(_sinkController.close());
+  }
+
+  @override
+  Future<void> flush() async {}
+}
+
+class _StreamSocket implements SSHSocket {
+  _StreamSocket(this.stream);
+
+  @override
+  final Stream<Uint8List> stream;
+
+  final _sinkController = StreamController<List<int>>();
+  final _doneCompleter = Completer<void>();
+  bool closed = false;
 
   @override
   StreamSink<List<int>> get sink => _sinkController.sink;

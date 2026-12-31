@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:dartssh2/src/kex/kex_x25519.dart';
+import 'package:dartssh2/src/ssh_errors.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -44,7 +45,7 @@ void main() {
       final invalidPublicKey = Uint8List(31); // Invalid length
 
       expect(() => kex.computeSecret(invalidPublicKey),
-          throwsA(isA<ArgumentError>()));
+          throwsA(isA<SSHHandshakeError>()));
     });
 
     test('should handle valid inputs for scalar multiplication indirectly', () {
