@@ -178,7 +178,7 @@ class SftpFileWriter with DoneFuture {
   }
 
   void _handleLocalData(Uint8List chunk) {
-    if (_stopped) return;
+    if (_stopped || chunk.isEmpty) return;
 
     final chunkWriteOffset = offset + _bytesScheduled;
     _bytesScheduled += chunk.length;
@@ -189,7 +189,7 @@ class SftpFileWriter with DoneFuture {
         .writeBytes(
       chunk,
       offset: chunkWriteOffset,
-      chunkSize: chunk.length,
+      chunkSize: _chunkSize,
       maxPendingRequests: 1,
     )
         .then<void>(

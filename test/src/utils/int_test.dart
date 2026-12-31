@@ -20,17 +20,25 @@ void main() {
       }
     });
 
-    test('getUint64Split and setUint64Split match ByteData in both endians',
-        () {
+    test('getUint64Split and setUint64Split round-trip in both endians', () {
       for (final endian in [Endian.big, Endian.little]) {
         final buf = ByteData(16);
         for (final value in [0, 42, 0x100000001, 0x00123456789ABCDE]) {
           buf.setUint64Split(4, value, endian);
           expect(buf.getUint64Split(4, endian), value);
-          expect(buf.getUint64(4, endian), value);
         }
       }
     });
+
+    test('getUint64Split matches native ByteData.getUint64 on VM', () {
+      for (final endian in [Endian.big, Endian.little]) {
+        final buf = ByteData(16);
+        for (final value in [0, 42, 0x100000001, 0x00123456789ABCDE]) {
+          buf.setUint64Split(4, value, endian);
+          expect(buf.getUint64(4, endian), value);
+        }
+      }
+    }, testOn: 'vm');
 
     test('supports full 64-bit values including bit 63 set on VM', () {
       const highBitSet = -1; // 0xFFFFFFFFFFFFFFFF

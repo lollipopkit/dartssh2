@@ -2471,8 +2471,11 @@ class SSHTransport {
     if (_socketDone) {
       // Peer already closed while computing KEX; do not complete readiness,
       // send NEWKEYS, or prompt for host key verification. Drain any
-      // already-buffered DISCONNECT first.
+      // already-buffered DISCONNECT first, advancing _remotePacketSN for the
+      // KEX reply and each skipped packet so encrypted rekeys verify MACs
+      // with the right sequence number.
       while (_buffer.isNotEmpty && !isClosed) {
+        _remotePacketSN.increase();
         final next = _consumePacket();
         if (next == null || next.isEmpty) break;
         final nextId = SSHMessage.readMessageId(next);

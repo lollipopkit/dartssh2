@@ -720,6 +720,7 @@ class SftpFile {
     }
 
     final endOffset = offset + length;
+    var eofOffset = endOffset;
     final completedReads = <int, Uint8List?>{};
     var reservedOffset = offset;
     var bytesRead = 0;
@@ -727,7 +728,6 @@ class SftpFile {
     var pendingReadCount = 0;
     var activeReadLimit = 1;
     var effectiveChunkSize = chunkSize;
-    var stopScheduling = false;
     var outputEnded = false;
     Object? pendingError;
     StackTrace? pendingStackTrace;
@@ -753,7 +753,6 @@ class SftpFile {
       if (pendingError != null) return;
       pendingError = error;
       pendingStackTrace = stackTrace;
-      stopScheduling = true;
     }
 
     void issueRead(int startOffset, int requestLength) {
@@ -768,19 +767,8 @@ class SftpFile {
           }
 
           if (chunk == null) {
-            stopScheduling = true;
+            eofOffset = min(eofOffset, startOffset);
             completedReads[startOffset] = null;
-            notifyReadComplete();
-            return;
-          }
-
-          if (chunk.length > requestLength) {
-            recordError(
-              SftpError(
-                'Received ${chunk.length} bytes for a $requestLength-byte read',
-              ),
-              StackTrace.current,
-            );
             notifyReadComplete();
             return;
           }
@@ -798,18 +786,18 @@ class SftpFile {
           completedReads[startOffset] = chunk;
 
           if (chunk.length < requestLength &&
-              startOffset + chunk.length < endOffset) {
+              startOffset + chunk.length < eofOffset) {
             // Only treat a short reply >= _kMinReadSize as the server's real
             // read capacity so a tiny hiccup does not shrink later requests.
             if (chunk.length >= _kMinReadSize) {
               effectiveChunkSize = min(effectiveChunkSize, chunk.length);
             }
-            if (!stopScheduling) {
+            if (pendingError == null) {
               issueRead(
                 startOffset + chunk.length,
                 min(
                   requestLength - chunk.length,
-                  endOffset - startOffset - chunk.length,
+                  eofOffset - startOffset - chunk.length,
                 ),
               );
             }
@@ -825,13 +813,13 @@ class SftpFile {
     }
 
     void scheduleReads() {
-      while (!stopScheduling &&
-          reservedOffset < endOffset &&
+      while (pendingError == null &&
+          reservedOffset < eofOffset &&
           pendingReadCount < activeReadLimit &&
           completedReads.length < maxPendingRequests) {
         final startOffset = reservedOffset;
         final requestLength =
-            min(effectiveChunkSize, endOffset - reservedOffset);
+            min(effectiveChunkSize, eofOffset - reservedOffset);
         issueRead(startOffset, requestLength);
         reservedOffset += requestLength;
       }
@@ -849,7 +837,12 @@ class SftpFile {
         if (chunk == null) {
           outputEnded = true;
         } else {
-          final remaining = length - bytesRead;
+          final remaining =
+              min(length - bytesRead, eofOffset - nextOutputOffset);
+          if (remaining <= 0) {
+            outputEnded = true;
+            continue;
+          }
           final outputChunk = chunk.length <= remaining
               ? chunk
               : Uint8List.sublistView(chunk, 0, remaining);
@@ -865,7 +858,11 @@ class SftpFile {
       }
 
       scheduleReads();
-      if (pendingReadCount == 0) break;
+      if (outputEnded || nextOutputOffset >= eofOffset) {
+        if (pendingReadCount == 0) break;
+      } else if (pendingReadCount == 0) {
+        break;
+      }
       await waitForReadComplete();
     }
   }
@@ -989,13 +986,13 @@ class SftpFile {
 
     // Brought down to where the server says that the file ends.
     var endOffset = offset + length;
+    var eofOffset = endOffset;
     final completionQueue = Queue<(int startOffset, Uint8List? chunk)>();
     var reservedOffset = offset;
     var bytesWritten = 0;
     var pendingReadCount = 0;
     var activeReadLimit = 1;
     var effectiveChunkSize = chunkSize;
-    var stopScheduling = false;
     Object? pendingError;
     StackTrace? pendingStackTrace;
     Completer<void>? completionSignal;
@@ -1023,7 +1020,6 @@ class SftpFile {
       if (pendingError != null) return;
       pendingError = error;
       pendingStackTrace = stackTrace;
-      stopScheduling = true;
     }
 
     void issueRead(int startOffset, int requestLength) {
@@ -1036,20 +1032,8 @@ class SftpFile {
             return;
           }
           if (chunk == null) {
-            if (exact) {
-              stopScheduling = true;
-            }
+            eofOffset = min(eofOffset, startOffset);
             completionQueue.add((startOffset, null));
-            notifyReadComplete();
-            return;
-          }
-          if (chunk.length > requestLength) {
-            recordError(
-              SftpError(
-                'Received ${chunk.length} bytes for a $requestLength-byte read',
-              ),
-              StackTrace.current,
-            );
             notifyReadComplete();
             return;
           }
@@ -1064,16 +1048,16 @@ class SftpFile {
           activeReadLimit = min(maxPendingRequests, activeReadLimit + 1);
           completionQueue.add((startOffset, chunk));
           if (chunk.length < requestLength &&
-              startOffset + chunk.length < endOffset) {
+              startOffset + chunk.length < eofOffset) {
             if (chunk.length >= _kMinReadSize) {
               effectiveChunkSize = min(effectiveChunkSize, chunk.length);
             }
-            if (!stopScheduling) {
+            if (pendingError == null) {
               issueRead(
                 startOffset + chunk.length,
                 min(
                   requestLength - chunk.length,
-                  endOffset - startOffset - chunk.length,
+                  eofOffset - startOffset - chunk.length,
                 ),
               );
             }
@@ -1089,12 +1073,12 @@ class SftpFile {
     }
 
     void scheduleReads() {
-      while (!stopScheduling &&
-          reservedOffset < endOffset &&
+      while (pendingError == null &&
+          reservedOffset < eofOffset &&
           pendingReadCount < activeReadLimit) {
         final startOffset = reservedOffset;
         final requestLength =
-            min(effectiveChunkSize, endOffset - reservedOffset);
+            min(effectiveChunkSize, eofOffset - reservedOffset);
         issueRead(startOffset, requestLength);
         reservedOffset += requestLength;
       }
@@ -1221,9 +1205,17 @@ class SftpFile {
 
     var bytesScheduled = 0;
     var nextWriteId = 0;
-    final pending = <int, Future<int>>{};
+    final pending = <int, Future<void>>{};
     Object? firstError;
     StackTrace? firstErrorStackTrace;
+    Completer<void>? slotAvailable;
+
+    void notifySlot() {
+      final signal = slotAvailable;
+      if (signal != null && !signal.isCompleted) {
+        signal.complete();
+      }
+    }
 
     void scheduleWrite() {
       final writeId = nextWriteId++;
@@ -1236,14 +1228,16 @@ class SftpFile {
       final writeOffset = offset + bytesScheduled;
       bytesScheduled += length;
 
-      pending[writeId] = _writeChunk(chunk, offset: writeOffset).then(
-        (_) => writeId,
+      pending[writeId] = _writeChunk(chunk, offset: writeOffset).then<void>(
+        (_) {},
         onError: (Object error, StackTrace stackTrace) {
           firstError ??= error;
           firstErrorStackTrace ??= stackTrace;
-          return writeId;
         },
-      );
+      ).whenComplete(() {
+        pending.remove(writeId);
+        notifySlot();
+      });
     }
 
     while (bytesScheduled < data.length && firstError == null) {
@@ -1251,14 +1245,19 @@ class SftpFile {
           pending.length < effectiveMaxPending) {
         scheduleWrite();
       }
-
-      final completedId = await Future.any(pending.values);
-      pending.remove(completedId);
+      if (pending.length >= effectiveMaxPending &&
+          bytesScheduled < data.length &&
+          firstError == null) {
+        final signal = slotAvailable = Completer<void>();
+        await signal.future;
+        if (identical(slotAvailable, signal)) {
+          slotAvailable = null;
+        }
+      }
     }
 
-    while (pending.isNotEmpty) {
-      final completedId = await Future.any(pending.values);
-      pending.remove(completedId);
+    if (pending.isNotEmpty) {
+      await Future.wait(pending.values.toList(growable: false));
     }
 
     if (firstError != null) {
@@ -1298,7 +1297,14 @@ class SftpFile {
   Future<Uint8List?> _readChunk(int length, [int offset = 0]) async {
     _mustNotBeClosed();
     final reply = await _client._sendRead(_handle, offset, length);
-    if (reply is SftpDataPacket) return reply.data;
+    if (reply is SftpDataPacket) {
+      if (reply.data.length > length) {
+        throw SftpError(
+          'Received ${reply.data.length} bytes for a $length-byte read',
+        );
+      }
+      return reply.data;
+    }
     if (reply is! SftpStatusPacket) throw SftpError('Unexpected reply');
     SftpStatusError.check(reply);
     return null;

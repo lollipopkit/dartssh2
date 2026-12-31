@@ -523,11 +523,25 @@ class SSHHttpClientResponse {
         }
       } else if (inHeader) {
         if (normalizedLine.trim().isEmpty) {
+          final code = statusCode;
+          // RFC 9110 §15.2: interim 1xx responses other than 101 Switching
+          // Protocols are followed by another response; discard them and
+          // keep reading until the final response.
+          if (code != null && code >= 100 && code < 200 && code != 101) {
+            statusCode = null;
+            reasonPhrase = null;
+            headers.clear();
+            contentLength = -1;
+            inHeader = false;
+            inBody = false;
+            return;
+          }
+
           inBody = true;
 
-          // RFC 9110 §6.4.1 and RFC 9112 §6.3: 1xx, 204, 304, and HEAD
+          // RFC 9110 §6.4.1 and RFC 9112 §6.3: 101, 204, 304, and HEAD
           // responses never carry a body.
-          if (_responseHasNoBody(statusCode, method)) {
+          if (_responseHasNoBody(code, method)) {
             finished = true;
             return;
           }
@@ -603,7 +617,10 @@ class SSHHttpClientResponse {
       }
       lineDecoder.close();
     } finally {
-      socket.close();
+      // SSHHttpClient never reuses connections; destroy immediately tears down
+      // the underlying forwarded channel even when the peer stalls or leaves
+      // the stream open (e.g. idleTimeout, parse error, or bodyless response).
+      socket.destroy();
     }
 
     // try {
@@ -635,15 +652,38 @@ class SSHHttpClientResponse {
 }
 
 bool _responseHasNoBody(int? statusCode, String? method) {
-  if (method != null && method.toUpperCase() == 'HEAD') return true;
-  if (statusCode == null) return false;
-  if (statusCode >= 100 && statusCode < 200) return true;
-  return statusCode == 204 || statusCode == 304;
+  if (method == 'HEAD') return true;
+  return statusCode == 101 || statusCode == 204 || statusCode == 304;
 }
 
 Uri _parseHostHeaderUri(String val) {
   final hasScheme = RegExp(r'^[a-zA-Z][a-zA-Z0-9+\-.]*://').hasMatch(val);
   return Uri.parse(hasScheme ? val : '//$val');
+}
+
+/// Extracts an explicitly supplied port from a `Host` header value before
+/// [Uri.parse] normalizes scheme default ports (such as `:80` on `http://`).
+int? _parseHostHeaderExplicitPort(String val) {
+  final trimmed = val.trim();
+  final schemeEnd = trimmed.indexOf('://');
+  var authority = schemeEnd >= 0 ? trimmed.substring(schemeEnd + 3) : trimmed;
+  final pathStart = authority.indexOf(RegExp(r'[/?#]'));
+  if (pathStart >= 0) {
+    authority = authority.substring(0, pathStart);
+  }
+  final at = authority.lastIndexOf('@');
+  if (at >= 0) {
+    authority = authority.substring(at + 1);
+  }
+  if (authority.startsWith('[')) {
+    final bracketEnd = authority.indexOf(']');
+    if (bracketEnd < 0 || bracketEnd + 1 >= authority.length) return null;
+    if (authority[bracketEnd + 1] != ':') return null;
+    return int.tryParse(authority.substring(bracketEnd + 2));
+  }
+  final colon = authority.lastIndexOf(':');
+  if (colon < 0) return null;
+  return int.tryParse(authority.substring(colon + 1));
 }
 
 class _SSHHttpClientResponseHeaders implements SSHHttpHeaders {
@@ -781,8 +821,7 @@ class _SSHHttpClientResponseHeaders implements SSHHttpHeaders {
   int? get port {
     final val = value(SSHHttpHeaders.hostHeader);
     if (val != null) {
-      final uri = _parseHostHeaderUri(val);
-      return uri.hasPort ? uri.port : null;
+      return _parseHostHeaderExplicitPort(val);
     }
     return null;
   }

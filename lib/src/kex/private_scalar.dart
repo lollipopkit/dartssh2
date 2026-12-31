@@ -19,19 +19,23 @@ BigInt generateEcPrivateScalar(
 
   while (true) {
     final bytes = Uint8List.fromList(byteSource(byteLength));
-    if (bytes.length != byteLength) {
-      throw ArgumentError(
-        'Random byte source must return exactly $byteLength bytes',
-      );
-    }
+    try {
+      if (bytes.length != byteLength) {
+        throw ArgumentError(
+          'Random byte source must return exactly $byteLength bytes',
+        );
+      }
 
-    if (excessBits != 0) {
-      bytes[0] &= 0xff >> excessBits;
-    }
+      if (excessBits != 0) {
+        bytes[0] &= 0xff >> excessBits;
+      }
 
-    final candidate = decodeBigIntWithSign(1, bytes);
-    if (candidate > BigInt.zero && candidate < order) {
-      return candidate;
+      final candidate = decodeBigIntWithSign(1, bytes);
+      if (candidate > BigInt.zero && candidate < order) {
+        return candidate;
+      }
+    } finally {
+      bytes.fillRange(0, bytes.length, 0);
     }
   }
 }

@@ -180,9 +180,9 @@ void main() {
         // that view() aliased above.
         expect(consumed, [77, 2, 3, 4]);
         consumed[1] = 88;
-        // Nothing else can observe this buffer's storage once it's fully
-        // drained, but the mutation must still be visible on the returned
-        // array itself (it's live memory, not a snapshot).
+        // Observing the mutation through the earlier `peeked` view proves
+        // consumeView() aliases the backing storage rather than copying.
+        expect(peeked[1], 88);
         expect(consumed, [77, 88, 3, 4]);
       });
     });

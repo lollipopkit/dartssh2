@@ -1392,6 +1392,111 @@ void main() {
       expect(writer.progress, 4);
       harness.dispose();
     });
+
+    test('SftpFileWriter ignores empty chunks without failing upload',
+        () async {
+      final harness = _SftpHarness();
+      await harness.nextOutgoingPacket();
+      harness.sendResponsePacket(SftpVersionPacket(3));
+      await harness.client.handshake;
+
+      final fileFuture = harness.client.open('/tmp/f');
+      final open = SftpOpenPacket.decode(await harness.nextOutgoingPacket());
+      harness.sendResponsePacket(
+        SftpHandlePacket(open.requestId, Uint8List.fromList([1])),
+      );
+      final file = await fileFuture;
+
+      final writer = file.write(
+        Stream.fromIterable([
+          Uint8List(0),
+          Uint8List.fromList('ABCD'.codeUnits),
+          Uint8List(0),
+        ]),
+      );
+
+      final write = SftpWritePacket.decode(await harness.nextOutgoingPacket());
+      expect(write.offset, 0);
+      expect(write.data, Uint8List.fromList('ABCD'.codeUnits));
+      harness.sendResponsePacket(
+        SftpStatusPacket(
+          requestId: write.requestId,
+          code: SftpStatusCode.ok,
+          message: 'ok',
+        ),
+      );
+
+      await writer.done;
+      expect(writer.progress, 4);
+      harness.dispose();
+    });
+
+    test('out-of-order EOF does not truncate earlier in-flight short read',
+        () async {
+      final harness = _SftpHarness();
+      await harness.nextOutgoingPacket();
+      harness.sendResponsePacket(SftpVersionPacket(3));
+      await harness.client.handshake;
+
+      final fileFuture = harness.client.open('/tmp/f');
+      final open = SftpOpenPacket.decode(await harness.nextOutgoingPacket());
+      harness.sendResponsePacket(
+        SftpHandlePacket(open.requestId, Uint8List.fromList([1])),
+      );
+      final file = await fileFuture;
+
+      // File actually has 7 bytes ("ABCDEFG"), caller asks for 12 bytes.
+      final readFuture = file
+          .read(length: 12, chunkSize: 4, maxPendingRequests: 2)
+          .fold<List<int>>(<int>[], (acc, c) => acc..addAll(c));
+
+      final read0 = SftpReadPacket.decode(await harness.nextOutgoingPacket());
+      expect(read0.offset, 0);
+      harness.sendResponsePacket(
+        SftpDataPacket(read0.requestId, Uint8List.fromList('ABCD'.codeUnits)),
+      );
+
+      final read1 = SftpReadPacket.decode(await harness.nextOutgoingPacket());
+      final read2 = SftpReadPacket.decode(await harness.nextOutgoingPacket());
+      expect(read1.offset, 4);
+      expect(read2.offset, 8);
+
+      // Later offset (8) returns EOF BEFORE offset 4 finishes.
+      harness.sendResponsePacket(
+        SftpStatusPacket(
+          requestId: read2.requestId,
+          code: SftpStatusCode.eof,
+          message: 'eof',
+        ),
+      );
+
+      // Earlier offset (4) returns a short read ("EF"); must still retry [6, 8).
+      harness.sendResponsePacket(
+        SftpDataPacket(read1.requestId, Uint8List.fromList('EF'.codeUnits)),
+      );
+
+      final retry = SftpReadPacket.decode(await harness.nextOutgoingPacket());
+      expect(retry.offset, 6);
+      expect(retry.length, 2);
+      harness.sendResponsePacket(
+        SftpDataPacket(retry.requestId, Uint8List.fromList('G'.codeUnits)),
+      );
+
+      final tail = SftpReadPacket.decode(await harness.nextOutgoingPacket());
+      expect(tail.offset, 7);
+      expect(tail.length, 1);
+      harness.sendResponsePacket(
+        SftpStatusPacket(
+          requestId: tail.requestId,
+          code: SftpStatusCode.eof,
+          message: 'eof',
+        ),
+      );
+
+      final bytes = await readFuture;
+      expect(utf8.decode(bytes), 'ABCDEFG');
+      harness.dispose();
+    });
   });
 }
 

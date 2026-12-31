@@ -84,13 +84,13 @@ void main() {
       expect(socket.closed, isTrue);
     });
 
-    test('stops immediately on bodyless responses (HEAD, 204, 304, 100)',
+    test('stops immediately on bodyless responses (HEAD, 204, 304, 101)',
         () async {
       for (final (statusLine, method) in [
         ('HTTP/1.1 200 OK\r\ncontent-length: 999\r\n', 'HEAD'),
         ('HTTP/1.1 204 No Content\r\n', 'GET'),
         ('HTTP/1.1 304 Not Modified\r\n', 'GET'),
-        ('HTTP/1.1 100 Continue\r\n', 'GET'),
+        ('HTTP/1.1 101 Switching Protocols\r\n', 'GET'),
       ]) {
         final controller = StreamController<Uint8List>();
         final socket = _StreamSocket(controller.stream);
@@ -101,12 +101,50 @@ void main() {
           method: method,
         ).timeout(const Duration(seconds: 1));
         expect(response.body, isEmpty);
-        expect(socket.closed, isTrue);
+        expect(socket.destroyed, isTrue);
         await controller.close();
       }
     });
 
-    test('idleTimeout throws TimeoutException and closes socket', () async {
+    test('skips interim 1xx responses and returns final response', () async {
+      final socket = _FakeSocket([
+        'HTTP/1.1 103 Early Hints\r\n',
+        'link: </style.css>; rel=preload\r\n',
+        '\r\n',
+        'HTTP/1.1 100 Continue\r\n',
+        '\r\n',
+        'HTTP/1.1 200 OK\r\n',
+        'content-length: 5\r\n',
+        '\r\n',
+        'hello',
+      ]);
+
+      final response = await SSHHttpClientResponse.from(socket);
+
+      expect(response.statusCode, 200);
+      expect(response.reasonPhrase, 'OK');
+      expect(response.body, 'hello');
+      expect(response.headers.value('link'), isNull);
+    });
+
+    test('matches HEAD method case-sensitively', () async {
+      final socket = _FakeSocket([
+        'HTTP/1.1 501 Not Implemented\r\n',
+        'content-length: 4\r\n',
+        '\r\n',
+        'nope',
+      ]);
+
+      final response = await SSHHttpClientResponse.from(
+        socket,
+        method: 'head',
+      );
+
+      expect(response.statusCode, 501);
+      expect(response.body, 'nope');
+    });
+
+    test('idleTimeout throws TimeoutException and destroys socket', () async {
       final controller = StreamController<Uint8List>();
       final socket = _StreamSocket(controller.stream);
       controller
@@ -119,7 +157,7 @@ void main() {
         ),
         throwsA(isA<TimeoutException>()),
       );
-      expect(socket.closed, isTrue);
+      expect(socket.destroyed, isTrue);
       await controller.close();
     });
 
@@ -128,6 +166,10 @@ void main() {
         ('example.com:8080', 'example.com', 8080),
         ('example.com', 'example.com', null),
         ('[::1]:2222', '::1', 2222),
+        ('[::1]', '::1', null),
+        ('http://example.com:80', 'example.com', 80),
+        ('https://example.com:443', 'example.com', 443),
+        ('http://example.com', 'example.com', null),
         ('http://example.com:9090', 'example.com', 9090),
       ]) {
         final socket = _FakeSocket([
@@ -421,6 +463,7 @@ class _StreamSocket implements SSHSocket {
   final _sinkController = StreamController<List<int>>();
   final _doneCompleter = Completer<void>();
   bool closed = false;
+  bool destroyed = false;
 
   @override
   StreamSink<List<int>> get sink => _sinkController.sink;
@@ -440,6 +483,7 @@ class _StreamSocket implements SSHSocket {
   @override
   void destroy() {
     closed = true;
+    destroyed = true;
     if (!_doneCompleter.isCompleted) {
       _doneCompleter.complete();
     }

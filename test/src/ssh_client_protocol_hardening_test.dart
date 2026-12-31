@@ -18,6 +18,7 @@ void main() {
     SSHChangePasswordRequestHandler? onChangePassword,
     SSHUserInfoRequestHandler? onUserInfo,
     List<SSHSigner>? signers,
+    Duration? authTimeout,
   }) async {
     final socket = _RecordingSocket();
     final trace = <String>[];
@@ -25,6 +26,7 @@ void main() {
       socket,
       username: 'demo',
       keepAliveInterval: null,
+      authTimeout: authTimeout,
       onCheckHostKey: (_, __) => SSHHostkeyVerdict.accept,
       onPasswordRequest: onPassword,
       onChangePasswordRequest: onChangePassword,
@@ -149,6 +151,51 @@ void main() {
       // No stale password request was sent.
       expect(trace.skip(traceBefore), isEmpty);
       expect(client.isClosed, isFalse);
+    });
+
+    test(
+        'stale password callback settling during active prompt does not start authTimeout',
+        () async {
+      final passwordCompleter = Completer<String?>();
+      final otpCompleter = Completer<List<String>?>();
+      final (client, _, _) = await connectToAuth(
+        onPassword: () => passwordCompleter.future,
+        onUserInfo: (_) => otpCompleter.future,
+        authTimeout: const Duration(milliseconds: 50),
+      );
+
+      // Start password prompt (Gen 1 pauses authTimeout).
+      client.handlePacket(SSH_Message_Userauth_Failure(
+        methodsLeft: const ['password', 'keyboard-interactive'],
+        partialSuccess: false,
+      ).encode());
+      await settle();
+
+      // Advance to keyboard-interactive (Gen 2) and enter InfoRequest prompt.
+      client.handlePacket(SSH_Message_Userauth_Failure(
+        methodsLeft: const ['keyboard-interactive'],
+        partialSuccess: false,
+      ).encode());
+      await settle();
+      client.handlePacket(SSH_Message_Userauth_InfoRequest(
+        name: '',
+        instruction: '',
+        lang: '',
+        prompts: [SSHUserInfoPrompt('OTP: ', false)],
+      ).encode());
+      await settle();
+
+      // Stale Gen 1 password callback settles while Gen 2 OTP prompt is active:
+      // must NOT restart authTimeout.
+      passwordCompleter.complete('stale');
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(client.isClosed, isFalse);
+
+      // Completing auth succeeds cleanly.
+      otpCompleter.complete(const ['123456']);
+      await settle();
+      client.handlePacket(SSH_Message_Userauth_Success().encode());
+      await client.authenticated;
     });
   });
 

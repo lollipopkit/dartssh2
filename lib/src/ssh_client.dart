@@ -1081,13 +1081,19 @@ class SSHClient {
 
   /// What [ask] answers, with [authTimeout] paused: the user may be asked, and
   /// the time they take is not the network's.
+  ///
+  /// Scoped to the current [_authGeneration] so a superseded callback settling
+  /// later never restarts [authTimeout] during a newer interactive prompt.
   Future<T> _asked<T>(FutureOr<T> Function() ask) async {
+    final generation = _authGeneration;
     _authTimeoutTimer?.cancel();
     _authTimeoutTimer = null;
     try {
       return await ask();
     } finally {
-      _startAuthTimer();
+      if (_isAuthCurrent(generation)) {
+        _startAuthTimer();
+      }
     }
   }
 
@@ -2127,6 +2133,7 @@ class SSHClient {
     if (_currentAuthMethod == SSHAuthMethod.publicKey &&
         _signersLeft.isNotEmpty) {
       _authGeneration++;
+      if (_authTimeoutTimer == null) _startAuthTimer();
       return _catchAuth(_authWithNextPublicKey);
     }
 
@@ -2158,6 +2165,9 @@ class SSHClient {
     // Advance only here, after all synchronous guards above, and wrap every
     // method in _catchAuth so failures are reported under the new generation.
     _authGeneration++;
+    // Ensure authTimeout is running if an earlier superseded _asked() paused
+    // it; a new method that immediately calls _asked() will pause it again.
+    if (_authTimeoutTimer == null) _startAuthTimer();
     switch (_currentAuthMethod!) {
       case SSHAuthMethod.none:
         return _catchAuth(_authWithNone);
@@ -2604,7 +2614,7 @@ class SSHRemoteForward {
 
   void close() {
     _connections.close();
-    _client.cancelForwardRemote(this);
+    unawaited(_client.cancelForwardRemote(this).catchError((_) => false));
   }
 
   @override

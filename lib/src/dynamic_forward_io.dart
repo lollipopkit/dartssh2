@@ -128,6 +128,8 @@ class _SocksConnection {
     onResume: () => _clientSub?.resume(),
   );
   Timer? _handshakeTimer;
+  Timer? _resetDrainTimer;
+  Future<void>? _uploadDone;
   bool _closed = false;
   bool _dialing = false;
   bool _clientEof = false;
@@ -140,9 +142,7 @@ class _SocksConnection {
     _clientSub = _client.listen(
       _onClientData,
       onDone: _handleClientEOF,
-      // A reset still leaves already-queued uplink bytes to be drained;
-      // _stream() notices the closed client socket on its own.
-      onError: (_, __) => _handleClientEOF(),
+      onError: (_, __) => _handleClientError(),
       cancelOnError: true,
     );
 
@@ -166,9 +166,32 @@ class _SocksConnection {
     }
   }
 
+  void _handleClientError() {
+    if (_state != _SocksState.streaming) {
+      unawaited(close());
+      return;
+    }
+    if (!_upload.isClosed) {
+      unawaited(_upload.close());
+    }
+    // Client socket reset/errored: it cannot receive downstream data anymore,
+    // so give already-queued uplink bytes a bounded drain window and tear down
+    // without waiting forever on a silent or stalled remote channel.
+    _resetDrainTimer ??= Timer(options.connectTimeout, () {
+      unawaited(close());
+    });
+    final drain = _uploadDone ?? Future<void>.value();
+    unawaited(
+      Future.any([
+        drain,
+        if (_remote != null) _remote!.done,
+      ]).catchError((_) {}).whenComplete(close),
+    );
+  }
+
   /// Runs the connection once open until both directions have finished.
   Future<void> _stream(SSHForwardChannel remote) async {
-    final uploadDone = () async {
+    final uploadDone = _uploadDone = () async {
       try {
         await remote.sink.addStream(_upload.stream.handleError((_) {}));
         await remote.flush();
@@ -201,6 +224,8 @@ class _SocksConnection {
 
     await _clientSub?.cancel();
     _handshakeTimer?.cancel();
+    _resetDrainTimer?.cancel();
+    _resetDrainTimer = null;
     if (!_upload.isClosed) {
       unawaited(_upload.close());
     }

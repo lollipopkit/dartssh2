@@ -545,10 +545,15 @@ class SSHChannelController {
   /// Completes once what was added so far has gone out, as the remote window
   /// takes it.
   Future<void> sent() async {
-    if (_done.isCompleted) return;
+    if (_done.isCompleted || _localStream.isClosed) return;
     final barrier = Completer<void>();
     _flushBarriers.add(barrier);
-    _localStream.add(_SSHChannelFlushBarrier(barrier));
+    try {
+      _localStream.add(_SSHChannelFlushBarrier(barrier));
+    } catch (_) {
+      _flushBarriers.remove(barrier);
+      rethrow;
+    }
     _uploadLoop.activate();
     await barrier.future;
   }

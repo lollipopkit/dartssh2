@@ -55,9 +55,9 @@ class SSHKexNist implements SSHKexECDH {
     SSHCryptoBackend? backend,
   }) {
     final width = (secretBits + 7) ~/ 8;
-    final sshCurve = _sshCurveIdByCurve(curve);
     final pinned = backend ?? sshCryptoBackend;
-    final native = pinned?.ecdhKeyPair(sshCurve);
+    final sshCurve = pinned == null ? null : _trySshCurveIdByCurve(curve);
+    final native = sshCurve == null ? null : pinned?.ecdhKeyPair(sshCurve);
     if (native != null) {
       final (privBytes, pubBytes) = native;
       final expectedPubLen = 1 + 2 * width;
@@ -180,15 +180,18 @@ class SSHKexNist implements SSHKexECDH {
     }
     final width = secretByteLength;
     _validatePeerPointEncoding(remotePublicKey, width);
-    final native = _backend?.ecdhSharedSecret(
-      sshCurveId,
-      _privateKeyBytes,
-      remotePublicKey,
-    );
+    final sshCurve = _backend == null ? null : _trySshCurveIdByCurve(curve);
+    final native = sshCurve == null
+        ? null
+        : _backend?.ecdhSharedSecret(
+            sshCurve,
+            _privateKeyBytes,
+            remotePublicKey,
+          );
     if (native != null) {
       if (native.length != width) {
         throw SSHHandshakeError(
-          '$sshCurveId shared secret must be $width bytes, got ${native.length}',
+          '$sshCurve shared secret must be $width bytes, got ${native.length}',
         );
       }
       return native;
@@ -283,25 +286,13 @@ int _getSecretBitsByName(String name) {
   }
 }
 
-String _sshCurveIdByName(String name) {
-  switch (name) {
-    case 'p256':
-      return 'nistp256';
-    case 'p384':
-      return 'nistp384';
-    case 'p521':
-      return 'nistp521';
-    default:
-      throw ArgumentError('Unknown curve name: $name');
-  }
-}
-
-String _getNameByCurve(ECDomainParameters curve) {
-  if (curve is ECCurve_secp256r1) return 'p256';
-  if (curve is ECCurve_secp384r1) return 'p384';
-  if (curve is ECCurve_secp521r1) return 'p521';
-  throw ArgumentError('Unknown curve type: $curve');
+String? _trySshCurveIdByCurve(ECDomainParameters curve) {
+  if (curve is ECCurve_secp256r1) return 'nistp256';
+  if (curve is ECCurve_secp384r1) return 'nistp384';
+  if (curve is ECCurve_secp521r1) return 'nistp521';
+  return null;
 }
 
 String _sshCurveIdByCurve(ECDomainParameters curve) =>
-    _sshCurveIdByName(_getNameByCurve(curve));
+    _trySshCurveIdByCurve(curve) ??
+    (throw ArgumentError('Unknown curve type: $curve'));
