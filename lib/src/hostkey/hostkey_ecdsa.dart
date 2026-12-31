@@ -26,6 +26,10 @@ class SSHEcdsaPublicKey implements SSHHostKey {
       throw Exception('Invalid key type: $type');
     }
     final curveId = reader.readUtf8();
+    // Require the curve identifier to match the key type (SSH_ERR_EC_CURVE_MISMATCH).
+    if (type != 'ecdsa-sha2-$curveId') {
+      throw FormatException('Curve $curveId does not match key type $type');
+    }
     final q = reader.readString();
     return SSHEcdsaPublicKey(type: type, curveId: curveId, q: q);
   }

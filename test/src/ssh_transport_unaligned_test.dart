@@ -26,8 +26,8 @@ void main() {
     );
     transport
       ..receivedVersion('SSH-2.0-test')
-      ..serverCipherType = SSHCipherType.aes256ctr
-      ..serverMacType = SSHMacType.hmacSha256
+      ..remoteCipherType = SSHCipherType.aes256ctr
+      ..remoteMacType = SSHMacType.hmacSha256
       ..decryptCipher =
           SSHCipherType.aes256ctr.createCipher(key, iv, forEncryption: false)
       ..remoteMac = SSHMacType.hmacSha256

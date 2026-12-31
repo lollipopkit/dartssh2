@@ -14,8 +14,16 @@ extension SSHTransportTesting on SSHTransport {
   set kexType(SSHKexType? value) => _kexType = value;
   set clientCipherType(SSHCipherType? value) => _clientCipherType = value;
   set serverCipherType(SSHCipherType? value) => _serverCipherType = value;
+  SSHCipherType? get localCipherType => _localCipherType;
+  set localCipherType(SSHCipherType? value) => _localCipherType = value;
+  SSHCipherType? get remoteCipherType => _remoteCipherType;
+  set remoteCipherType(SSHCipherType? value) => _remoteCipherType = value;
   set clientMacType(SSHMacType? value) => _clientMacType = value;
   set serverMacType(SSHMacType? value) => _serverMacType = value;
+  SSHMacType? get localMacType => _localMacType;
+  set localMacType(SSHMacType? value) => _localMacType = value;
+  SSHMacType? get remoteMacType => _remoteMacType;
+  set remoteMacType(SSHMacType? value) => _remoteMacType = value;
 
   set sharedSecret(BigInt? value) {
     _sharedSecret = value;
@@ -35,6 +43,27 @@ extension SSHTransportTesting on SSHTransport {
   bool get kexInProgress => _kexInProgress;
   set kexInProgress(bool value) => _kexInProgress = value;
   set sentKexInit(bool value) => _sentKexInit = value;
+  set receivedKexInit(bool value) => _receivedKexInit = value;
+  bool get isFirstKex => _isFirstKex;
+  set isFirstKex(bool value) => _isFirstKex = value;
+  void setStrictKex(bool value) => _strictKex = value;
+  int get nextKexMessage => _nextKexMessage;
+  set nextKexMessage(int value) => _nextKexMessage = value;
+  SSHPacketSN get localPacketSN => _localPacketSN;
+  SSHPacketSN get remotePacketSN => _remotePacketSN;
+  void sendKexInit() => _sendKexInit();
+  bool verifyHostkey({
+    required SSHHostkeyType? type,
+    required Uint8List keyBytes,
+    required Uint8List signatureBytes,
+    required Uint8List exchangeHash,
+  }) =>
+      _verifyHostkey(
+        type: type,
+        keyBytes: keyBytes,
+        signatureBytes: signatureBytes,
+        exchangeHash: exchangeHash,
+      );
 
   BlockCipher? get encryptCipher => _encryptCipher;
   BlockCipher? get decryptCipher => _decryptCipher;

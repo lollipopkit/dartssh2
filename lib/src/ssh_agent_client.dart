@@ -193,6 +193,8 @@ class SSHAgentClient implements SSHAgentHandler {
   static String? _keyType(Uint8List blob) {
     try {
       return SSHMessageReader(blob).readUtf8();
+    } on SSHPacketError {
+      return null;
     } on RangeError {
       return null;
     } on FormatException {
@@ -203,6 +205,8 @@ class SSHAgentClient implements SSHAgentHandler {
   static T _parse<T>(T Function() read) {
     try {
       return read();
+    } on SSHPacketError {
+      throw SSHAgentError('malformed reply');
     } on RangeError {
       throw SSHAgentError('malformed reply');
     } on FormatException {
