@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:dartssh2/src/message/base.dart';
+import 'package:dartssh2/src/ssh_channel.dart';
 import 'package:dartssh2/src/ssh_client.dart';
 import 'package:dartssh2/src/ssh_packet.dart';
 import 'package:dartssh2/src/ssh_transport.dart';
@@ -695,6 +696,155 @@ void main() {
       expect(secondTransportDone, isTrue);
       expect(client.isClosed, isTrue);
       await expectLater(client.done, completes);
+    });
+  });
+
+  group('SSHSession.destroy client channel lifecycle (ServerBox #2492)', () {
+    test(
+        'holds channel id until peer CHANNEL_CLOSE, ignores late in-flight packets, and reuses id after peer close',
+        () async {
+      final (client, trace, socket) = await connectToAuth(
+        onPassword: () => 'secret',
+      );
+      client.handlePacket(SSH_Message_Userauth_Success().encode());
+      await client.authenticated;
+
+      // Open session 0 (shell) against a peer that ignores signal requests.
+      final shell0Future = client.shell();
+      await settle();
+      client.handlePacket(
+        SSH_Message_Channel_Confirmation(
+          recipientChannel: 0,
+          senderChannel: 100,
+          initialWindowSize: 1024,
+          maximumPacketSize: 1024,
+          data: Uint8List(0),
+        ).encode(),
+      );
+      await settle();
+      // Reply to pty-req and shell requests.
+      client.handlePacket(
+        SSH_Message_Channel_Success(recipientChannel: 0).encode(),
+      );
+      client.handlePacket(
+        SSH_Message_Channel_Success(recipientChannel: 0).encode(),
+      );
+      final session0 = await shell0Future;
+      expect(session0.channel.channelId, 0);
+
+      trace.clear();
+      session0.kill(SSHSignal.HUP);
+      session0.destroy();
+      await session0.done.timeout(const Duration(seconds: 1));
+      expect(
+        trace.where((l) => l.startsWith('->')).toList(),
+        [
+          contains('SSH_Message_Channel_Request'),
+          contains('SSH_Message_Channel_EOF'),
+          contains('SSH_Message_Channel_Close'),
+        ],
+      );
+
+      // Before peer sends CHANNEL_CLOSE for channel 0, a new channel must NOT
+      // reuse channel id 0.
+      final shell1Future = client.shell();
+      await settle();
+      final open1 =
+          trace.lastWhere((l) => l.contains('SSH_Message_Channel_Open'));
+      expect(open1, contains('senderChannel: 1'));
+      client.handlePacket(
+        SSH_Message_Channel_Confirmation(
+          recipientChannel: 1,
+          senderChannel: 101,
+          initialWindowSize: 1024,
+          maximumPacketSize: 1024,
+          data: Uint8List(0),
+        ).encode(),
+      );
+      await settle();
+      client.handlePacket(
+        SSH_Message_Channel_Success(recipientChannel: 1).encode(),
+      );
+      client.handlePacket(
+        SSH_Message_Channel_Success(recipientChannel: 1).encode(),
+      );
+      final session1 = await shell1Future;
+      expect(session1.channel.channelId, 1);
+
+      // Deliver late in-flight peer packets to destroyed channel 0: no
+      // outbound packets may be sent and no error may be thrown.
+      final writesBefore = socket.writeCount;
+      client.handlePacket(
+        SSH_Message_Channel_Data(
+          recipientChannel: 0,
+          data: Uint8List.fromList([1, 2, 3]),
+        ).encode(),
+      );
+      client.handlePacket(
+        SSH_Message_Channel_Extended_Data(
+          recipientChannel: 0,
+          dataTypeCode: SSHChannelExtendedDataType.stderr,
+          data: Uint8List.fromList([4, 5]),
+        ).encode(),
+      );
+      client.handlePacket(
+        SSH_Message_Channel_Window_Adjust(
+          recipientChannel: 0,
+          bytesToAdd: 0xFFFFFFFF,
+        ).encode(),
+      );
+      client.handlePacket(
+        SSH_Message_Channel_Request(
+          recipientChannel: 0,
+          requestType: 'keepalive@openssh.com',
+          wantReply: true,
+        ).encode(),
+      );
+      client.handlePacket(
+        SSH_Message_Channel_Success(recipientChannel: 0).encode(),
+      );
+      client.handlePacket(
+        SSH_Message_Channel_Failure(recipientChannel: 0).encode(),
+      );
+      client.handlePacket(
+        SSH_Message_Channel_EOF(recipientChannel: 0).encode(),
+      );
+      await settle();
+      expect(socket.writeCount, writesBefore);
+
+      // Once peer's CHANNEL_CLOSE arrives for channel 0, channel 0 is torn down
+      // without emitting any extra packet and subsequent channels open cleanly.
+      client.handlePacket(
+        SSH_Message_Channel_Close(recipientChannel: 0).encode(),
+      );
+      await settle();
+      expect(socket.writeCount, writesBefore);
+
+      trace.clear();
+      final shell2Future = client.shell();
+      await settle();
+      final open2 =
+          trace.lastWhere((l) => l.contains('SSH_Message_Channel_Open'));
+      expect(open2, contains('senderChannel: 2'));
+      client.handlePacket(
+        SSH_Message_Channel_Confirmation(
+          recipientChannel: 2,
+          senderChannel: 102,
+          initialWindowSize: 1024,
+          maximumPacketSize: 1024,
+          data: Uint8List(0),
+        ).encode(),
+      );
+      await settle();
+      client.handlePacket(
+        SSH_Message_Channel_Success(recipientChannel: 2).encode(),
+      );
+      client.handlePacket(
+        SSH_Message_Channel_Success(recipientChannel: 2).encode(),
+      );
+      final session2 = await shell2Future;
+      expect(session2.channel.channelId, 2);
+      expect(client.isClosed, isFalse);
     });
   });
 }

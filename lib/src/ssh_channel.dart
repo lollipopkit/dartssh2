@@ -82,13 +82,19 @@ class SSHChannelController {
     return threshold < 1 ? 1 : threshold;
   }
 
-  /// A [StreamController] that accepts data from local end of the channel.
-  final _localStream = StreamController<SSHChannelData>();
+  /// Whether [_localStream] has ever been subscribed to.
+  var _localStreamListened = false;
 
-  late final StreamSink<SSHChannelData> _localSink =
-      _SSHChannelSink(_localStream);
+  /// A [StreamController] that accepts data from local end of the channel.
+  late final _localStream = StreamController<SSHChannelData>(
+    onListen: () => _localStreamListened = true,
+  );
+
+  late final StreamSink<SSHChannelData> _localSink = _SSHChannelSink(this);
 
   late final _localStreamConsumer = SSHChannelDataConsumer(_localStream.stream);
+
+  final _onLocalCancel = <void Function()>[];
 
   SSHChannelData? _pendingUploadData;
 
@@ -277,9 +283,8 @@ class SSHChannelController {
   Future<void> close() async {
     if (_done.isCompleted) return;
 
-    _localConsumerCancelled = true;
     _failFlushBarriers(SSHStateError('Channel closed before flush completed'));
-    _localStreamConsumer.cancel();
+    _cancelLocalSink();
     _sendEOFIfNeeded();
 
     if (_remoteStream.isClosed) {
@@ -299,16 +304,31 @@ class SSHChannelController {
         error ?? SSHStateError('Channel destroyed before flush completed');
     _flushFailureState.terminate(destroyError, stackTrace);
     if (_done.isCompleted) return;
-    _localConsumerCancelled = true;
     _failFlushBarriers(destroyError, stackTrace);
     _remoteStream.close();
-    _localStreamConsumer.cancel();
+    _cancelLocalSink();
     _sendEOFIfNeeded();
     _sendCloseIfNeeded();
     _finish(
       error ?? SSHStateError('Channel destroyed before receiving reply'),
       stackTrace,
     );
+  }
+
+  void _cancelLocalSink() {
+    _localConsumerCancelled = true;
+    _localStreamConsumer.cancel();
+    if (!_localStreamListened && !_localStream.isClosed) {
+      // When remoteInitialWindowSize == 0, _uploadLoop never started
+      // _localStreamConsumer so _localStream has never been listened to;
+      // attach-and-cancel it so subsequent sink.close() does not hang forever.
+      unawaited(_localStream.stream.listen((_) {}, onError: (_) {}).cancel());
+    }
+    final callbacks = _onLocalCancel.toList(growable: false);
+    _onLocalCancel.clear();
+    for (final cb in callbacks) {
+      cb();
+    }
   }
 
   Future<bool> _sendRequest(SSHMessage request) async {
@@ -332,6 +352,8 @@ class SSHChannelController {
 
   void _handleWindowAdjustMessage(int bytesToAdd) {
     printDebug?.call('SSHChannel._handleWindowAdjustMessage: $bytesToAdd');
+
+    if (_hasSentClose || _done.isCompleted) return;
 
     if (bytesToAdd < 0) {
       throw ArgumentError.value(bytesToAdd, 'bytesToAdd', 'must be positive');
@@ -399,8 +421,10 @@ class SSHChannelController {
   void _handleRequestMessage(SSH_Message_Channel_Request request) {
     printDebug?.call('SSHChannel._handleRequest: ${request.requestType}');
 
+    if (_hasSentClose || _done.isCompleted) return;
+
     final success = _requestHandler(request);
-    if (!request.wantReply) return;
+    if (!request.wantReply || _hasSentClose || _done.isCompleted) return;
     success ? _sendRequestSuccess() : _sendRequestFailure();
   }
 
@@ -714,29 +738,77 @@ class _SSHChannelFlushBarrier extends SSHChannelData {
 }
 
 class _SSHChannelSink implements StreamSink<SSHChannelData> {
-  _SSHChannelSink(this._controller);
+  _SSHChannelSink(this._channel);
 
-  final StreamController<SSHChannelData> _controller;
+  final SSHChannelController _channel;
+
+  StreamController<SSHChannelData> get _controller => _channel._localStream;
+
+  bool get _isDiscarding =>
+      _channel._localConsumerCancelled ||
+      _channel._done.isCompleted ||
+      _controller.isClosed;
 
   @override
   void add(SSHChannelData data) {
+    if (_isDiscarding) return;
     _controller.add(data);
   }
 
   @override
   void addError(Object error, [StackTrace? stackTrace]) {
+    if (_isDiscarding) return;
     _controller.addError(error, stackTrace);
   }
 
   @override
-  Future<void> addStream(Stream<SSHChannelData> stream) async {
-    await for (final data in stream) {
-      add(data);
+  Future<void> addStream(Stream<SSHChannelData> stream) {
+    if (_isDiscarding) {
+      return stream.listen(null).cancel();
     }
+    final done = Completer<void>();
+    StreamSubscription<SSHChannelData>? sub;
+    void onCancel() {
+      if (done.isCompleted) return;
+      final active = sub;
+      sub = null;
+      if (active != null) {
+        unawaited(active.cancel().catchError((_) {}));
+      }
+      done.complete();
+    }
+
+    sub = stream.listen(
+      add,
+      onError: (Object error, StackTrace stackTrace) {
+        _channel._onLocalCancel.remove(onCancel);
+        sub = null;
+        if (!done.isCompleted) done.completeError(error, stackTrace);
+      },
+      onDone: () {
+        _channel._onLocalCancel.remove(onCancel);
+        sub = null;
+        if (!done.isCompleted) done.complete();
+      },
+      cancelOnError: true,
+    );
+    if (_isDiscarding) {
+      onCancel();
+    } else if (!done.isCompleted) {
+      _channel._onLocalCancel.add(onCancel);
+    }
+    return done.future;
   }
 
   @override
-  Future<void> close() => _controller.close();
+  Future<void> close() {
+    if (_controller.isClosed) return _controller.done;
+    if ((_channel._localConsumerCancelled || _channel._done.isCompleted) &&
+        !_channel._localStreamListened) {
+      unawaited(_controller.stream.listen((_) {}, onError: (_) {}).cancel());
+    }
+    return _controller.close();
+  }
 
   @override
   Future<void> get done => _controller.done;

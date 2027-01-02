@@ -39,6 +39,7 @@ class SSHSession {
     _channel.setRequestHandler(_handleRequest);
 
     done.then((_) {
+      _closing = true;
       if (!_exitCompleter.isCompleted) {
         _exitCompleter.complete(_exitCode);
       }
@@ -50,12 +51,22 @@ class SSHSession {
       onDone: _handleChannelDataDone,
     );
 
-    _stdinController.stream
-        .map((data) => SSHChannelData(data))
-        .pipe(_channel.sink);
+    unawaited(
+      _stdinController.stream
+          .map((data) => SSHChannelData(data))
+          .pipe(_channel.sink)
+          .catchError((Object error, StackTrace stackTrace) {
+        if (_closing) return;
+        _closing = true;
+        _channel.close();
+        Error.throwWithStackTrace(error, stackTrace);
+      }),
+    );
   }
 
   final SSHChannel _channel;
+
+  var _closing = false;
 
   int? _exitCode;
 
@@ -118,7 +129,17 @@ class SSHSession {
 
   /// Close the session. After this call, the session is no longer usable.
   void close() {
+    _closing = true;
     _channel.close();
+  }
+
+  /// Closes the session immediately in both directions, sending
+  /// `SSH_MSG_CHANNEL_CLOSE` without waiting for the remote side to close.
+  ///
+  /// After this call, no more data can be sent or received on this session.
+  void destroy() {
+    _closing = true;
+    _channel.destroy();
   }
 
   /// Waits for the remote process to report an exit status.
