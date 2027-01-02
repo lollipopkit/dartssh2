@@ -749,7 +749,8 @@ void main() {
       // reuse channel id 0.
       final shell1Future = client.shell();
       await settle();
-      final open1 = trace.lastWhere((l) => l.contains('SSH_Message_Channel_Open'));
+      final open1 =
+          trace.lastWhere((l) => l.contains('SSH_Message_Channel_Open'));
       expect(open1, contains('senderChannel: 1'));
       client.handlePacket(
         SSH_Message_Channel_Confirmation(
@@ -822,7 +823,8 @@ void main() {
       trace.clear();
       final shell2Future = client.shell();
       await settle();
-      final open2 = trace.lastWhere((l) => l.contains('SSH_Message_Channel_Open'));
+      final open2 =
+          trace.lastWhere((l) => l.contains('SSH_Message_Channel_Open'));
       expect(open2, contains('senderChannel: 2'));
       client.handlePacket(
         SSH_Message_Channel_Confirmation(

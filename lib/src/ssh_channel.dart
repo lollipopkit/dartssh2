@@ -767,26 +767,36 @@ class _SSHChannelSink implements StreamSink<SSHChannelData> {
       return stream.listen(null).cancel();
     }
     final done = Completer<void>();
-    late final StreamSubscription<SSHChannelData> sub;
+    StreamSubscription<SSHChannelData>? sub;
     void onCancel() {
       if (done.isCompleted) return;
-      unawaited(sub.cancel().catchError((_) {}));
+      final active = sub;
+      sub = null;
+      if (active != null) {
+        unawaited(active.cancel().catchError((_) {}));
+      }
       done.complete();
     }
 
-    _channel._onLocalCancel.add(onCancel);
     sub = stream.listen(
       add,
       onError: (Object error, StackTrace stackTrace) {
         _channel._onLocalCancel.remove(onCancel);
+        sub = null;
         if (!done.isCompleted) done.completeError(error, stackTrace);
       },
       onDone: () {
         _channel._onLocalCancel.remove(onCancel);
+        sub = null;
         if (!done.isCompleted) done.complete();
       },
       cancelOnError: true,
     );
+    if (_isDiscarding) {
+      onCancel();
+    } else if (!done.isCompleted) {
+      _channel._onLocalCancel.add(onCancel);
+    }
     return done.future;
   }
 

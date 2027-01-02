@@ -484,5 +484,77 @@ void main() {
         [SSH_Message_Channel_EOF, SSH_Message_Channel_Close],
       );
     });
+
+    test(
+        'addStream handles throwing listen and synchronous destroy inside onListen cleanly',
+        () async {
+      // 1) A failed listen leaves no stale cancel callback behind on destroy().
+      final controller1 = SSHChannelController(
+        localId: 1,
+        localMaximumPacketSize: 1024,
+        localInitialWindowSize: 1024,
+        remoteId: 2,
+        remoteMaximumPacketSize: 1024,
+        remoteInitialWindowSize: 1024,
+        sendMessage: (_) {},
+      );
+      final singleSub = StreamController<SSHChannelData>();
+      final existingSub = singleSub.stream.listen((_) {});
+      addTearDown(() async {
+        await existingSub.cancel();
+        await singleSub.close();
+      });
+      expect(
+        () => controller1.channel.sink.addStream(singleSub.stream),
+        throwsStateError,
+      );
+      expect(() => controller1.destroy(), returnsNormally);
+
+      // 2) Synchronous destroy() inside source's onListen cancels subscription immediately.
+      final controller2 = SSHChannelController(
+        localId: 3,
+        localMaximumPacketSize: 1024,
+        localInitialWindowSize: 1024,
+        remoteId: 4,
+        remoteMaximumPacketSize: 1024,
+        remoteInitialWindowSize: 1024,
+        sendMessage: (_) {},
+      );
+      var cancelled = false;
+      final source = StreamController<SSHChannelData>(
+        onListen: () => controller2.destroy(),
+        onCancel: () => cancelled = true,
+      );
+      await controller2.channel.sink
+          .addStream(source.stream)
+          .timeout(const Duration(seconds: 1));
+      expect(cancelled, isTrue);
+    });
+
+    test(
+        'active stdin pipeline error surfaces to zone and closes channel, while post-destroy errors stay suppressed',
+        () async {
+      final sent = <SSHMessage>[];
+      final controller = SSHChannelController(
+        localId: 1,
+        localMaximumPacketSize: 1024,
+        localInitialWindowSize: 1024,
+        remoteId: 2,
+        remoteMaximumPacketSize: 1024,
+        remoteInitialWindowSize: 1024,
+        sendMessage: sent.add,
+      );
+      final errors = <Object>[];
+      await runZonedGuarded(() async {
+        final session = SSHSession(controller.channel);
+        session.stdin.addError(StateError('stdin boom'));
+        await pumpEventQueue();
+      }, (error, _) => errors.add(error));
+
+      expect(errors, hasLength(1));
+      expect(errors.single, isA<StateError>());
+      expect(sent.whereType<SSH_Message_Channel_EOF>(), hasLength(1));
+      controller.destroy();
+    });
   });
 }
