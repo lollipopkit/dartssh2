@@ -339,5 +339,150 @@ void main() {
 
       await expectLater(flushFuture, throwsA(same(transportError)));
     });
+
+    test(
+        'SSHSession.destroy sends EOF and CHANNEL_CLOSE immediately and ignores late post-close peer packets',
+        () async {
+      final sent = <SSHMessage>[];
+      final controller = SSHChannelController(
+        localId: 1,
+        localMaximumPacketSize: 1024,
+        localInitialWindowSize: 1024,
+        remoteId: 2,
+        remoteMaximumPacketSize: 1024,
+        remoteInitialWindowSize: 1024,
+        sendMessage: sent.add,
+      );
+      final session = SSHSession(controller.channel);
+      final stdoutDone = session.stdout.drain<void>();
+      final stderrDone = session.stderr.drain<void>();
+
+      session.kill(SSHSignal.HUP);
+      session.destroy();
+      // Repeated destroy/close calls are idempotent and emit no extra messages.
+      session.destroy();
+      session.close();
+
+      await session.done.timeout(const Duration(seconds: 1));
+      await stdoutDone.timeout(const Duration(seconds: 1));
+      await stderrDone.timeout(const Duration(seconds: 1));
+      expect(await session.waitForExit().timeout(const Duration(seconds: 1)),
+          isNull);
+
+      expect(
+        sent.map((m) => m.runtimeType).toList(),
+        [
+          SSH_Message_Channel_Request,
+          SSH_Message_Channel_EOF,
+          SSH_Message_Channel_Close,
+        ],
+      );
+      final sigReq = sent.first as SSH_Message_Channel_Request;
+      expect(sigReq.requestType, SSHChannelRequestType.signal);
+      expect(sigReq.signalName, 'HUP');
+
+      // RFC 4254 §5.3: after sending CHANNEL_CLOSE, late in-flight peer
+      // messages must not elicit any further channel packets or throw.
+      final countAfterDestroy = sent.length;
+      controller.handleMessage(
+        SSH_Message_Channel_Request(
+          recipientChannel: 1,
+          requestType: 'keepalive@openssh.com',
+          wantReply: true,
+        ),
+      );
+      controller.handleMessage(
+        SSH_Message_Channel_Window_Adjust(
+          recipientChannel: 1,
+          bytesToAdd: 0xFFFFFFFF,
+        ),
+      );
+      controller.handleMessage(
+        SSH_Message_Channel_Data(
+          recipientChannel: 1,
+          data: Uint8List.fromList([1, 2, 3]),
+        ),
+      );
+      controller.handleMessage(
+        SSH_Message_Channel_Close(recipientChannel: 1),
+      );
+      expect(sent.length, countAfterDestroy);
+    });
+
+    test(
+        'SSHSession.destroy with zero initial window does not hang sink.close or leak writes, and cancels active stdin.addStream',
+        () async {
+      // 1) remoteInitialWindowSize == 0: _uploadLoop never started.
+      final zeroController = SSHChannelController(
+        localId: 1,
+        localMaximumPacketSize: 1024,
+        localInitialWindowSize: 1024,
+        remoteId: 2,
+        remoteMaximumPacketSize: 1024,
+        remoteInitialWindowSize: 0,
+        sendMessage: (_) {},
+      );
+      final zeroSession = SSHSession(zeroController.channel);
+      zeroSession.destroy();
+      zeroSession.write(Uint8List.fromList([1, 2, 3]));
+      await zeroSession.stdin.close().timeout(const Duration(seconds: 1));
+      await zeroController.channel.sink
+          .close()
+          .timeout(const Duration(seconds: 1));
+
+      // 2) Active stdin.addStream is cancelled promptly when destroy() runs.
+      final sent = <SSHMessage>[];
+      final activeController = SSHChannelController(
+        localId: 3,
+        localMaximumPacketSize: 1024,
+        localInitialWindowSize: 1024,
+        remoteId: 4,
+        remoteMaximumPacketSize: 1024,
+        remoteInitialWindowSize: 1024,
+        sendMessage: sent.add,
+      );
+      final activeSession = SSHSession(activeController.channel);
+      var sourceCancelled = false;
+      final source = StreamController<Uint8List>(
+        onCancel: () => sourceCancelled = true,
+      );
+      final piping = activeSession.stdin.addStream(source.stream);
+      await pumpEventQueue();
+      activeSession.destroy();
+      await pumpEventQueue();
+      expect(sourceCancelled, isTrue);
+      await piping.timeout(const Duration(seconds: 1));
+      await activeSession.stdin.close().timeout(const Duration(seconds: 1));
+    });
+
+    test(
+        'request handler calling destroy() during wantReply request emits no post-close reply',
+        () {
+      final sent = <SSHMessage>[];
+      final controller = SSHChannelController(
+        localId: 1,
+        localMaximumPacketSize: 1024,
+        localInitialWindowSize: 1024,
+        remoteId: 2,
+        remoteMaximumPacketSize: 1024,
+        remoteInitialWindowSize: 1024,
+        sendMessage: sent.add,
+      );
+      controller.channel.setRequestHandler((_) {
+        controller.destroy();
+        return true;
+      });
+      controller.handleMessage(
+        SSH_Message_Channel_Request(
+          recipientChannel: 1,
+          requestType: 'keepalive@openssh.com',
+          wantReply: true,
+        ),
+      );
+      expect(
+        sent.map((m) => m.runtimeType).toList(),
+        [SSH_Message_Channel_EOF, SSH_Message_Channel_Close],
+      );
+    });
   });
 }
